@@ -121,7 +121,6 @@
                  ((DAP_JTAG != 0)         ? (1U << 1) : 0U) |
                  ((SWO_UART != 0)         ? (1U << 2) : 0U) |
                  ((SWO_MANCHESTER != 0)   ? (1U << 3) : 0U) |
-                 /* Atomic Commands  */     (1U << 4)       |
                  ((TIMESTAMP_CLOCK != 0U) ? (1U << 5) : 0U) |
                  ((SWO_STREAM != 0U)      ? (1U << 6) : 0U) |
                  ((DAP_UART != 0U)        ? (1U << 7) : 0U);
@@ -186,7 +185,9 @@
  //    delay:  delay time in ms
  void Delayms(uint32_t delay) {
    delay *= ((CPU_CLOCK/1000U) + (DELAY_SLOW_CYCLES-1U)) / DELAY_SLOW_CYCLES;
-   PIN_DELAY_SLOW(delay);
+   if (delay != 0U) {
+     PIN_DELAY_SLOW(delay);
+   }
  }
  
  
@@ -202,7 +203,9 @@
             (uint32_t)(*(request+1) << 8);
    delay *= ((CPU_CLOCK/1000000U) + (DELAY_SLOW_CYCLES-1U)) / DELAY_SLOW_CYCLES;
  
-   PIN_DELAY_SLOW(delay);
+   if (delay != 0U) {
+     PIN_DELAY_SLOW(delay);
+   }
  
    *response = DAP_OK;
    return ((2U << 16) | 1U);
@@ -250,8 +253,10 @@
    switch (port) {
  #if (DAP_SWD != 0)
      case DAP_PORT_SWD:
-       DAP_Data.debug_port = DAP_PORT_SWD;
-       PORT_SWD_SETUP();
+       if (!PORT_SWD_SETUP()) {
+         port = DAP_PORT_DISABLED;
+       }
+       DAP_Data.debug_port = (uint8_t)port;
        break;
  #endif
  #if (DAP_JTAG != 0)
@@ -311,7 +316,7 @@
    wait   = (uint32_t)(*(request+2) <<  0) |
             (uint32_t)(*(request+3) <<  8) |
             (uint32_t)(*(request+4) << 16) |
-            (uint32_t)(*(request+5) << 24);
+            ((uint32_t)*(request+5) << 24);
  
    if ((select & (1U << DAP_SWJ_SWCLK_TCK)) != 0U) {
      if ((value & (1U << DAP_SWJ_SWCLK_TCK)) != 0U) {
@@ -409,7 +414,7 @@
    clock = (uint32_t)(*(request+0) <<  0) |
            (uint32_t)(*(request+1) <<  8) |
            (uint32_t)(*(request+2) << 16) |
-           (uint32_t)(*(request+3) << 24);
+           ((uint32_t)*(request+3) << 24);
  
    if (clock == 0U) {
      *response = DAP_ERROR;
@@ -757,7 +762,7 @@
          match_value = (uint32_t)(*(request+0) <<  0) |
                        (uint32_t)(*(request+1) <<  8) |
                        (uint32_t)(*(request+2) << 16) |
-                       (uint32_t)(*(request+3) << 24);
+                       ((uint32_t)*(request+3) << 24);
          request += 4;
          match_retry = DAP_Data.transfer.match_retry;
          if ((request_value & DAP_TRANSFER_APnDP) != 0U) {
@@ -780,7 +785,7 @@
              break;
            }
          } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort);
-         if ((data & DAP_Data.transfer.match_mask) != match_value) {
+         if (response_value == DAP_TRANSFER_OK && (data & DAP_Data.transfer.match_mask) != match_value) {
            response_value |= DAP_TRANSFER_MISMATCH;
          }
          if (response_value != DAP_TRANSFER_OK) {
@@ -859,7 +864,7 @@
        data = (uint32_t)(*(request+0) <<  0) |
               (uint32_t)(*(request+1) <<  8) |
               (uint32_t)(*(request+2) << 16) |
-              (uint32_t)(*(request+3) << 24);
+              ((uint32_t)*(request+3) << 24);
        request += 4;
        if ((request_value & DAP_TRANSFER_MATCH_MASK) != 0U) {
          // Write match mask
@@ -1039,7 +1044,7 @@
          match_value = (uint32_t)(*(request+0) <<  0) |
                        (uint32_t)(*(request+1) <<  8) |
                        (uint32_t)(*(request+2) << 16) |
-                       (uint32_t)(*(request+3) << 24);
+                       ((uint32_t)*(request+3) << 24);
          request += 4;
          match_retry  = DAP_Data.transfer.match_retry;
          // Select JTAG chain
@@ -1065,7 +1070,7 @@
              break;
            }
          } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort);
-         if ((data & DAP_Data.transfer.match_mask) != match_value) {
+         if (response_value == DAP_TRANSFER_OK && (data & DAP_Data.transfer.match_mask) != match_value) {
            response_value |= DAP_TRANSFER_MISMATCH;
          }
          if (response_value != DAP_TRANSFER_OK) {
@@ -1127,7 +1132,7 @@
        data = (uint32_t)(*(request+0) <<  0) |
               (uint32_t)(*(request+1) <<  8) |
               (uint32_t)(*(request+2) << 16) |
-              (uint32_t)(*(request+3) << 24);
+              ((uint32_t)*(request+3) << 24);
        request += 4;
        if ((request_value & DAP_TRANSFER_MATCH_MASK) != 0U) {
          // Write match mask
@@ -1356,7 +1361,7 @@
        data = (uint32_t)(*(request+0) <<  0) |
               (uint32_t)(*(request+1) <<  8) |
               (uint32_t)(*(request+2) << 16) |
-              (uint32_t)(*(request+3) << 24);
+              ((uint32_t)*(request+3) << 24);
        request += 4;
        // Write DP/AP register
        retry = DAP_Data.transfer.retry_count;
@@ -1466,7 +1471,7 @@
        data = (uint32_t)(*(request+0) <<  0) |
               (uint32_t)(*(request+1) <<  8) |
               (uint32_t)(*(request+2) << 16) |
-              (uint32_t)(*(request+3) << 24);
+              ((uint32_t)*(request+3) << 24);
        request += 4;
        // Write DP/AP register
        retry = DAP_Data.transfer.retry_count;
@@ -1549,7 +1554,7 @@
    data = (uint32_t)(*(request+1) <<  0) |
           (uint32_t)(*(request+2) <<  8) |
           (uint32_t)(*(request+3) << 16) |
-          (uint32_t)(*(request+4) << 24);
+          ((uint32_t)*(request+4) << 24);
  
    // Write Abort register
    SWD_Transfer(DP_ABORT, &data);
@@ -1582,7 +1587,7 @@
    data = (uint32_t)(*(request+1) <<  0) |
           (uint32_t)(*(request+2) <<  8) |
           (uint32_t)(*(request+3) << 16) |
-          (uint32_t)(*(request+4) << 24);
+          ((uint32_t)*(request+4) << 24);
  
    // Write Abort register
    JTAG_WriteAbort(data);

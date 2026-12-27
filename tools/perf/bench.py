@@ -11,6 +11,10 @@ One command per case, producing the metrics defined in `docs/perf.md` §1 (D1):
 Every case records a parameter snapshot (git HEAD, sdkconfig key items, board
 ids, toolchain), the raw samples, n/min/p50/mean/p95/max, the classification of
 each failure (hang vs DAP dead vs target error) and, on request, retries.
+Exit 0 requires a complete first pass. Partial, failed and retry-recovered
+runs, failed gates and unavailable relative baselines exit 2. Only complete
+first passes can replace a baseline. Bulk rates use OpenOCD's transfer time.
+The separate effective rate includes verification, recovery and retries.
 
 This tool is not part of the firmware build and does not touch `main/` or
 `components/`.
@@ -30,6 +34,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import pathlib
 import re
@@ -38,6 +43,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from datetime import datetime
 
@@ -48,7 +54,7 @@ DEFAULT_ADDR = {"f1x": "0x20001000", "f4x": "0x20000000"}
 DEFAULT_LEN = {"f1x": 8192, "f4x": 32768}
 DEFAULT_READ_ADDR = {"f1x": "0x08000000", "f4x": "0x08000000"}
 
-HANG_KINDS = {"hang_during_program", "hang_before_target", "dap_dead"}
+HANG_KINDS = {"hang_after_target", "hang_during_program", "hang_before_target", "dap_dead"}
 
 # Relative gate rules, applied against perf_out/baseline.json (--save-baseline).
 # Absolute floors come from docs/perf.md §4 (Plan_v3 T4.1); they are written
@@ -65,12 +71,11 @@ GATE_RULES = {
 }
 BASELINE = "perf_out/baseline.json"
 
-RE_NUM = re.compile(r"[-+]?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?")
-RE_DUMP = re.compile(r"dumped (\d+) bytes in ([\d.]+)s \(([\d.]+) KiB/s\)")
-RE_LOAD = re.compile(r"downloaded (\d+) bytes in ([\d.]+)s \(([\d.]+) KiB/s\)")
-RE_RTT = re.compile(r"RTT_US=(\d+)")
-RE_WROTE = re.compile(r"wrote (\d+) bytes from file .* in ([\d.]+)s \(([\d.]+) KiB/s\)")
-RE_VERIFIED = re.compile(r"verified (\d+) bytes in ([\d.]+)s \(([\d.]+) KiB/s\)")
+RE_DUMP = re.compile(r"dumped (\d+) bytes in (\d+(?:\.\d+)?)s \((\d+(?:\.\d+)?) KiB/s\)")
+RE_LOAD = re.compile(r"downloaded (\d+) bytes in (\d+(?:\.\d+)?)s \((\d+(?:\.\d+)?) KiB/s\)")
+RE_RTT = re.compile(r"(?m)^\s*RTT_US=(\d+)\s*$")
+RE_WROTE = re.compile(r"wrote (\d+) bytes from file .* in (\d+(?:\.\d+)?)s \((\d+(?:\.\d+)?) KiB/s\)")
+RE_VERIFIED = re.compile(r"verified (\d+) bytes in (\d+(?:\.\d+)?)s \((\d+(?:\.\d+)?) KiB/s\)")
 
 
 # --------------------------------------------------------------------------- #
@@ -85,8 +90,12 @@ def run_oc(arglist: list[str], timeout: float, dry_run: bool = False) -> dict:
                 "timed_out": False, "dry_run": True}
 
     t0 = time.monotonic()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True)
+    try:
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, errors="replace")
+    except OSError as exc:
+        return {"cmd": cmd, "rc": None, "out": str(exc), "wall_s": time.monotonic() - t0,
+                "timed_out": False, "dry_run": False}
     timed_out = False
     try:
         out, _ = proc.communicate(timeout=timeout)
@@ -110,7 +119,7 @@ def classify(run: dict) -> str:
     if run["timed_out"]:
         if "Programming Started" in out and "Programming Finished" not in out:
             return "hang_during_program"
-        return "hang_before_target"
+        return "hang_after_target" if "TARGET_OK" in out else "hang_before_target"
     if "CMSIS-DAP command CMD_INFO failed" in out:
         return "dap_dead"
     if "unable to find a matching CMSIS-DAP device" in out \
@@ -126,7 +135,9 @@ def classify(run: dict) -> str:
         return "algorithm_timeout"
     if "Error: Error setting register" in out:
         return "swd_margin_error"
-    if run["rc"] != 0:
+    if re.search(r"(?i)verify failed|verification failed|verify error|verify mismatch", out):
+        return "verify_failed"
+    if run["rc"] != 0 or re.search(r"(?m)^\s*Error\s*:", out):
         return "error"
     return "ok"
 
@@ -134,6 +145,8 @@ def classify(run: dict) -> str:
 def openocd_args(args) -> list[str]:
     """Interface/target selection plus the knobs that must precede `init`."""
     out = ["-f", "interface/cmsis-dap.cfg", "-f", TARGET_CFG[args.target]]
+    if getattr(args, "adapter_serial", None):
+        out += ["-c", f"adapter serial {args.adapter_serial}"]
     if getattr(args, "vid_pid", None):
         out += ["-c", f"cmsis_dap_vid_pid {args.vid_pid}"]
     out += ["-c", f"adapter speed {args.swd_khz}"]
@@ -167,7 +180,8 @@ def sdkconfig_keys() -> dict:
     silently mislabelled as the default host/slave_c6 pair.
     """
     keys = ["CONFIG_IDF_TARGET=", "CONFIG_BRIDGE_ROLE_", "CONFIG_WLINK_CHANNEL=",
-            "CONFIG_WLINK_TX_RATE_", "CONFIG_WLINK_SWD_TIMEOUT_MS=",
+            "CONFIG_WLINK_TX_RATE_", "CONFIG_WLINK_ADAPTIVE=", "CONFIG_WLINK_STATS=",
+            "CONFIG_WLINK_PEER_WAIT_MS=", "CONFIG_WLINK_PEER_TIMEOUT_MS=", "CONFIG_WLINK_SWD_TIMEOUT_MS=",
             "CONFIG_WLINK_SWD_RETRIES=", "CONFIG_WLINK_SWD_VERBOSE_LOG=",
             "CONFIG_COMPILER_OPTIMIZATION_", "CONFIG_LOG_DEFAULT_LEVEL="]
     found = {}
@@ -309,143 +323,163 @@ def pulse_rts(port: str, seconds: float = 0.02) -> str:
 # cases
 # --------------------------------------------------------------------------- #
 
-def case_rtt(args) -> dict:
+def _rtt_script(args) -> list[str]:
     script = ["init", "halt"]
-    script.append(f'puts "TARGET_OK"')
+    script.append('puts "TARGET_OK"')
+    interval = f'if {{$i > 0}} {{sleep {args.interval_ms}}}; ' if args.interval_ms else ''
     script.append(f'for {{set i 0}} {{$i < {args.reps}}} {{incr i}} {{'
-                  f' puts "RTT_US=[lindex [time {{mdw {args.addr} 1}} 1] 0]" }}')
+                  f' {interval}puts "RTT_US=[lindex [time {{mdw {args.addr} 1}} 1] 0]" }}')
     script += ["shutdown"]
-    return _run_single_session(args, "rtt", script, [RE_RTT])
+    return script
+
+
+def case_rtt(args) -> dict:
+    return _run_single_session(args, "rtt", _rtt_script(args), [RE_RTT])
 
 
 def case_bulk_read(args) -> dict:
-    tmp = pathlib.Path("/tmp") / f"bench_dump_{os.getpid()}.bin"
-    script = ["init", "halt", 'puts "TARGET_OK"']
-    for _ in range(args.reps):
-        script.append(f'dump_image {tmp} {args.addr} {args.len}')
-    script.append("shutdown")
-    result = _run_single_session(args, "bulk-read", script, [RE_DUMP])
-    tmp.unlink(missing_ok=True)
-    return result
+    with tempfile.TemporaryDirectory(prefix="bench-") as folder:
+        dumps = [pathlib.Path(folder) / f"{i}.bin" for i in range(args.reps)]
+        script = ["init", "halt", 'puts "TARGET_OK"']
+        script += [f"dump_image {{{path}}} {args.addr} {args.len}" for path in dumps]
+        if len(dumps) == 1 and not args.expect_sha256:
+            script.append(f"verify_image {{{dumps[0]}}} {args.addr} bin")
+        script.append("shutdown")
+        return _run_single_session(args, "bulk-read", script, [RE_DUMP],
+                                   dumps=dumps, expected=args.expect_sha256)
 
 
 def case_bulk_write_ram(args) -> dict:
-    payload = pathlib.Path("/tmp") / f"bench_payload_{os.getpid()}.bin"
-    payload.write_bytes(bytes((i * 7 + 13) & 0xFF for i in range(args.len)))
-    script = ["init", "halt", 'puts "TARGET_OK"']
-    for _ in range(args.reps):
-        script.append(f'load_image {payload} {args.addr} bin')
-    script.append("shutdown")
-    result = _run_single_session(args, "bulk-write-ram", script, [RE_LOAD])
-    payload.unlink(missing_ok=True)
-    return result
+    with tempfile.TemporaryDirectory(prefix="bench-") as folder:
+        payload = pathlib.Path(folder) / "payload.bin"
+        payload.write_bytes(bytes((i * 7 + 13) & 0xFF for i in range(args.len)))
+        script = ["init", "halt", 'puts "TARGET_OK"']
+        for _ in range(args.reps):
+            script += [f"load_image {{{payload}}} {args.addr} bin",
+                       f"verify_image {{{payload}}} {args.addr} bin"]
+        script.append("shutdown")
+        return _run_single_session(args, "bulk-write-ram", script, [RE_LOAD])
+
+
+def _recover(args, entry: dict) -> None:
+    if args.recover and args.host_console and entry["status"] in HANG_KINDS:
+        entry["recover"] = pulse_rts(args.host_console)
+        time.sleep(3)
+
+
+def _result(case: str, requested: int, runs: list[dict], samples: list[float]) -> dict:
+    # Retrying RTT or bulk restarts the entire session. Flash repetitions
+    # each use an independent process and have independent retry budgets.
+    failures = [r for r in runs if r["status"] != "ok"]
+    first = sum(r["attempt"] == 1 and r["status"] == "ok" for r in runs)
+    final = len(runs) - len(failures)
+    total = requested if case == "flash-program" else 1
+    if len(samples) == requested:
+        status = "recovered" if failures else "complete"
+    elif samples or any(0 < r.get("samples", 0) < requested for r in runs):
+        status = "partial"
+    else:
+        status = "failed"
+    streak = longest = 0
+    for run in runs:
+        streak = 0 if run["status"] == "ok" else streak + 1
+        longest = max(streak, longest)
+    return {"case": case, "status": status, "samples": samples, "ok": len(samples),
+            "requested": requested, "runs": runs, "failures": failures,
+            "attempts": len(runs), "longest_failed_attempts": longest,
+            "sessions": {"first_ok": first, "final_ok": final, "requested": total,
+                         "first_rate": first / total, "final_rate": final / total}}
 
 
 def case_flash_program(args) -> dict:
-    elf = pathlib.Path(args.elf)
-    if not elf.is_absolute():
-        elf = REPO / elf
-    runs, samples, failures = [], [], []
-    attempts = 0
-    for rep in range(args.reps):
-        attempt = 0
-        while True:
-            attempt += 1
-            attempts += 1
-            script = ["init", f"program {elf} verify reset", "shutdown"]
+    elf = REPO / args.elf
+    runs, samples = [], []
+    for rep in range(1, args.reps + 1):
+        for attempt in range(1, args.retries + 2):
+            script = ["init", f"program {{{elf}}} verify reset", "shutdown"]
             run = run_oc(with_script(args, script), args.timeout, args.dry_run)
-            kind = "dry_run" if run.get("dry_run") else classify(run)
-            ok = kind == "ok" and "Programming Finished" in run["out"] \
-                and "Verified OK" in run["out"]
-            entry = {"rep": rep + 1, "attempt": attempt, "status": kind,
-                     "wall_s": run["wall_s"], "rc": run["rc"]}
-            if not ok:
-                entry["detail"] = run["out"][-600:]
-            m = RE_WROTE.search(run["out"])
-            if m:
-                entry["write_kibs"] = float(m.group(3))
-                entry["write_s"] = float(m.group(2))
-            m = RE_VERIFIED.search(run["out"])
-            if m:
-                entry["verify_kibs"] = float(m.group(3))
-                entry["verify_s"] = float(m.group(2))
+            kind = classify(run)
+            if kind == "ok" and not re.search(r"Programming Finished.*Verified OK",
+                                              run["out"], re.DOTALL):
+                kind = "missing_verification"
+            entry = {"rep": rep, "attempt": attempt, "status": kind,
+                     "wall_s": run["wall_s"], "rc": run["rc"], "timed_out": run["timed_out"]}
+            for name, pattern in (("write", RE_WROTE), ("verify", RE_VERIFIED)):
+                match = pattern.search(run["out"])
+                if match:
+                    entry[f"{name}_kibs"] = float(match.group(3))
+                    entry[f"{name}_s"] = float(match.group(2))
+                    entry[f"{name}_bytes"] = int(match.group(1))
             runs.append(entry)
-            print(f"[flash {rep + 1}/{args.reps}] attempt {attempt}: {kind} "
+            print(f"[flash {rep}/{args.reps}] attempt {attempt}: {kind} "
                   f"wall={run['wall_s']}s", file=sys.stderr, flush=True)
-            if ok:
+            if kind == "ok":
                 samples.append(run["wall_s"])
                 break
-            failures.append(entry)
-            if kind in HANG_KINDS and args.recover:
-                target = args.host_console
-                if target:
-                    entry["recover"] = pulse_rts(target)
-                    time.sleep(3)
-            if attempt > args.retries:
-                break
-    return {"case": "flash-program", "samples": samples, "runs": runs,
-            "failures": failures, "attempts": attempts,
-            "ok": len(samples), "requested": args.reps}
+            entry["detail"] = run["out"][-600:]
+            if attempt <= args.retries or rep < args.reps:
+                _recover(args, entry)
+    return _result("flash-program", args.reps, runs, samples)
 
 
-def _run_single_session(args, case: str, script: list[str], patterns: list[re.Pattern]) -> dict:
-    """Run one openocd session whose script prints the samples; parse them.
-
-    Every attempt is kept in `runs`, and every failed attempt in `failures` --
-    a retry that eventually succeeds must not erase the fact that the link
-    failed once. `ok` is the number of samples, `requested` the number asked
-    for, so `ok != requested` is the honest success signal.
-    """
-    attempts = 0
-    samples: list[float] = []
-    runs: list[dict] = []
-    failures: list[dict] = []
-    last_run: dict = {}
-    while True:
-        attempts += 1
-        run = run_oc(with_script(args, script), args.timeout, args.dry_run)
-        last_run = run
-        if run.get("dry_run"):
-            return {"case": case, "samples": [], "runs": [{"attempt": 1,
-                    "status": "dry_run", "cmd": run["cmd"]}],
-                    "failures": [], "attempts": 1, "ok": 0,
-                    "requested": args.reps}
-        kind = classify(run)
-        print(f"[{case}] attempt {attempts}: {kind} wall={run['wall_s']}s",
-              file=sys.stderr, flush=True)
-        if "TARGET_OK" not in run["out"]:
-            entry = {"attempt": attempts, "status": kind,
-                     "wall_s": run["wall_s"], "detail": run["out"][-600:]}
-            failures.append(entry)
-            runs.append(entry)
-            if args.recover and args.host_console and kind in HANG_KINDS:
-                entry["recover"] = pulse_rts(args.host_console)
-                time.sleep(3)
-            if attempts > args.retries:
-                break
-            continue
-        samples = _parse_samples(run["out"], case, patterns)
-        runs.append({"attempt": attempts,
-                     "status": "ok" if samples else "empty",
-                     "wall_s": run["wall_s"], "samples": len(samples)})
-        if samples or attempts > args.retries:
-            break
-    result = {"case": case, "samples": samples, "attempts": attempts,
-              "ok": len(samples), "requested": args.reps, "runs": runs,
-              "failures": failures}
-    if not samples and not args.dry_run:
-        result["last_output_tail"] = last_run.get("out", "")[-600:]
-    return result
+def _check_readback(dumps: list[pathlib.Path], size: int, expected: str | None,
+                    entry: dict) -> str:
+    digests = entry["sha256"] = []
+    for path in dumps:
+        if not path.is_file() or path.stat().st_size != size:
+            return "bad_dump_length"
+        digests.append(sha256_of(path))
+    reference = expected or digests[0]
+    if any(digest != reference for digest in digests):
+        return "verify_failed"
+    entry["verification"] = ("expected_sha256" if expected else
+                             "repeat" if len(dumps) > 1 else "verify_image")
+    return "ok"
 
 
-def _parse_samples(out: str, case: str, patterns: list[re.Pattern]) -> list[float]:
-    if case == "rtt":
-        return [float(v) for v in RE_RTT.findall(out)]
+def _run_single_session(args, case: str, script: list[str], patterns: list[re.Pattern],
+                        *, dumps=None, expected=None) -> dict:
+    """Use only a complete attempt for statistics. Retain diagnostic samples
+    from failed attempts separately, even if a later attempt succeeds."""
+    runs = []
     samples = []
-    for pat in patterns:
-        for m in pat.finditer(out):
-            samples.append(float(m.group(3)))  # KiB/s is always the last group
-    return samples
+    for attempt in range(1, args.retries + 2):
+        for path in dumps or ():
+            path.unlink(missing_ok=True)  # Never reuse a previous attempt's file.
+        run = run_oc(with_script(args, script), args.timeout, args.dry_run)
+        out = run["out"]
+        kind = classify(run)
+        matches = [m for pat in patterns for m in pat.finditer(out)]
+        values = [float(m.group(1 if case == "rtt" else 3)) for m in matches]
+        entry = {"attempt": attempt, "rc": run["rc"], "timed_out": run["timed_out"],
+                 "wall_s": run["wall_s"], "samples": len(values)}
+        if kind == "ok":
+            if "TARGET_OK" not in out:
+                kind = "target_not_ready"
+            elif len(values) != args.reps:
+                kind = "sample_count"
+            elif not all(math.isfinite(v) and v > 0 for v in values):
+                kind = "invalid_sample"
+            elif case != "rtt" and any(int(m.group(1)) != args.len for m in matches):
+                kind = "bad_byte_count"
+            elif case == "bulk-read":
+                kind = _check_readback(dumps, args.len, expected, entry) if dumps else "missing_dump"
+            if kind == "ok" and (case == "bulk-write-ram" or entry.get("verification") == "verify_image"):
+                verified = [int(m.group(1)) for m in RE_VERIFIED.finditer(out)]
+                if verified != [args.len] * args.reps:
+                    kind = "missing_verification"
+        entry["status"] = kind
+        runs.append(entry)
+        print(f"[{case}] attempt {attempt}: {kind} {len(values)}/{args.reps} "
+              f"wall={run['wall_s']}s", file=sys.stderr, flush=True)
+        if kind == "ok":
+            samples = values
+            break
+        entry["detail"] = out[-600:]
+        entry["observed"] = [v for v in values if math.isfinite(v)]
+        if attempt <= args.retries:
+            _recover(args, entry)
+    return _result(case, args.reps, runs, samples)
 
 
 # --------------------------------------------------------------------------- #
@@ -462,29 +496,27 @@ def summarise(result: dict) -> dict:
 
 
 def write_outputs(result: dict, snapshot_data: dict, args, started: float) -> dict:
-    payload = {
-        "case": result["case"],
-        "started": snapshot_data["when"],
-        "duration_s": round(time.monotonic() - started, 2),
-        "params": {k: v for k, v in vars(args).items()},
-        "snapshot": snapshot_data,
-        "unit": result["unit"],
-        "stats": result["stats"],
-        "samples": result["samples"],
-        "runs": result.get("runs", []),
-        "failures": result.get("failures", []),
-        "attempts": result.get("attempts"),
-        "ok": result.get("ok"),
-        "requested": result.get("requested"),
-    }
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    elapsed = time.monotonic() - started
+    payload = {**result, "started": snapshot_data["when"],
+               "duration_s": round(elapsed, 6), "params": vars(args), "snapshot": snapshot_data}
+    if result["case"] in ("bulk-read", "bulk-write-ram"):
+        verified = result["ok"] * args.len
+        payload["verified_bytes"] = verified
+        payload["effective_kibs"] = round(verified / 1024 / elapsed, 3) if elapsed else None
+    if args.gate:
+        payload["gate"] = [
+            {"name": name, "status": "NO_BASELINE" if ok is None else "PASS" if ok else "FAIL",
+             "detail": detail}
+            for name, ok, detail in gate_report(payload, load_baseline())
+        ]
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     out_dir = REPO / args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     base = out_dir / f"{stamp}-{result['case']}"
     json_path, md_path = base.with_suffix(".json"), base.with_suffix(".md")
     json_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
     md_path.write_text(render_markdown(payload), encoding="utf-8")
-    print(f"\nJSON: {json_path.relative_to(REPO)}\nMD  : {md_path.relative_to(REPO)}")
+    print(f"\nJSON: {json_path}\nMD  : {md_path}")
     return payload
 
 
@@ -496,7 +528,7 @@ def render_markdown(payload: dict) -> str:
              f"- duration: {payload['duration_s']} s",
              f"- git: `{s.get('git_head', '?')[:12]}`"
              + (" (dirty)" if s.get("git_dirty") else ""),
-             f"- openocd: `{s.get('openocd', ['?'])[0]}`",
+             f"- openocd: `{(s.get('openocd') or ['?'])[0]}`",
              f"- target: `{s.get('target_cfg')}` @ {s.get('swd_khz')} kHz",
              f"- params: `{json.dumps(payload['params'], ensure_ascii=False)}`", ""]
     if st.get("n"):
@@ -506,14 +538,25 @@ def render_markdown(payload: dict) -> str:
                   f"{st['p95']} | {st.get('p99')} | {st['max']} | {unit} |", ""]
     else:
         lines += ["_no samples_", ""]
-    if payload["case"] == "flash-program":
-        lines += [f"successful runs: **{payload.get('ok')} / {payload.get('requested')}**"
-                  f" ({payload.get('attempts')} attempts)", ""]
-        if payload.get("runs"):
-            lines += ["| rep | attempt | status | wall s |", "|---|---|---|---|"]
-            for r in payload["runs"]:
-                lines.append(f"| {r['rep']} | {r['attempt']} | `{r['status']}` | {r['wall_s']} |")
-            lines.append("")
+    sessions = payload["sessions"]
+    lines += [f"- Outcome **{payload['status']}**",
+              f"- Accepted samples {payload['ok']}/{payload['requested']}",
+              f"- First-pass sessions {sessions['first_ok']}/{sessions['requested']} "
+              f"({sessions['first_rate']:.1%})",
+              f"- Final sessions {sessions['final_ok']}/{sessions['requested']} "
+              f"({sessions['final_rate']:.1%})",
+              f"- Longest run of failed attempts {payload['longest_failed_attempts']}"]
+    if "verified_bytes" in payload:
+        lines.append(f"- Verified {payload['verified_bytes']} bytes, "
+                     f"{payload['effective_kibs']} KiB/s including retries and verification")
+    for check in payload.get("gate", []):
+        lines.append(f"- **{check['status']}** {check['name']} ({check['detail']})")
+    lines += ["", "| rep | attempt | status | wall s | rc | samples |",
+              "|---|---|---|---|---|---|"]
+    for r in payload["runs"]:
+        lines.append(f"| {r.get('rep', 1)} | {r['attempt']} | `{r['status']}` | "
+                     f"{r['wall_s']} | {r['rc']} | {r.get('samples', '-')} |")
+    lines.append("")
     fails = payload.get("failures") or []
     if fails:
         kinds = {}
@@ -545,13 +588,13 @@ def do_check(args) -> int:
     if not dap:
         print("== verdict == no CMSIS-DAP (303a:1002) attached")
         return 1
+    if not pathlib.Path(OPENOCD).exists():
+        print("== verdict == MISSING openocd")
+        return 1
     if not console:
         print("== verdict == DAP ready, but no host console CH340 (1a86:55d3) -- "
               "--recover will not work")
         return 0
-    if not pathlib.Path(OPENOCD).exists():
-        print("== verdict == MISSING openocd")
-        return 1
     print("== verdict == ready")
     return 0
 
@@ -560,20 +603,27 @@ def do_check(args) -> int:
 # gate / baseline
 # --------------------------------------------------------------------------- #
 
-def load_baseline() -> dict:
+def load_baseline(*, strict=False) -> dict:
     path = REPO / BASELINE
     if not path.exists():
         return {}
     try:
-        return json.loads(path.read_text())
-    except (OSError, json.JSONDecodeError) as exc:  # noqa: BLE001
+        data = json.loads(path.read_text())
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise
         print(f"warning: cannot read {path}: {exc}", file=sys.stderr)
         return {}
 
 
 def save_baseline(payload: dict) -> None:
     path = REPO / BASELINE
-    data = load_baseline()
+    if not _complete(payload):
+        raise ValueError("incomplete measurements cannot be saved as a baseline")
+    data = load_baseline(strict=True)
     data[payload["case"]] = {
         "when": payload["started"],
         "stats": payload["stats"],
@@ -584,35 +634,63 @@ def save_baseline(payload: dict) -> None:
         "params": payload.get("params", {}),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2) + "\n")
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        tmp.write(json.dumps(data, indent=2) + "\n")
+    pathlib.Path(tmp.name).replace(path)
     print(f"baseline updated: {path.relative_to(REPO)}")
 
 
-def gate_report(payload: dict, baseline: dict) -> list[tuple[str, bool, str]]:
-    """Compare one case against GATE_RULES + perf_out/baseline.json."""
-    case, st = payload["case"], payload["stats"]
-    if not st.get("n"):
-        return [("samples", False, "no samples")]
-    rule = GATE_RULES.get(case)
-    if not rule:
-        return [("samples", True, "no gate rule for this case")]
-    metric = rule["metric"]
-    cur = st.get(metric)
-    base = (baseline.get(case) or {}).get("stats") or {}
-    limit = rule.get("abs")
-    note = "absolute threshold"
-    if rule.get("factor") and base.get(metric):
-        rel = base[metric] * rule["factor"]
-        if limit is None:
-            limit, note = rel, f"{rule['factor']}x baseline {base[metric]}"
-        elif rule["op"] == "<=" and rel < limit:
-            limit, note = rel, f"{rule['factor']}x baseline {base[metric]}"
-    if limit is None:
-        return [(f"{metric}", True,
-                 f"{metric}={cur} recorded (no baseline/threshold yet)")]
-    ok = cur <= limit if rule["op"] == "<=" else cur >= limit
-    return [(f"{metric} {rule['op']} {round(limit, 3)}", ok,
-             f"{metric}={cur} ({note})")]
+def _complete(payload: dict) -> bool:
+    count = payload.get("requested", 0)
+    return (payload.get("status") == "complete" and not payload.get("failures")
+            and count > 0 and count == payload.get("ok") == payload["stats"].get("n"))
+
+
+def _baseline_value(payload: dict, baseline: dict, metric: str) -> float | None:
+    record = baseline.get(payload["case"])
+    if not isinstance(record, dict) or not isinstance(record.get("stats"), dict):
+        return None
+    value = record["stats"].get(metric)
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        return None
+    previous = record.get("params", {})
+    if not isinstance(previous, dict) or record.get("unit") != payload.get("unit"):
+        return None
+    if record["stats"].get("n", 0) != previous.get("reps"):
+        return None
+    keys = ("target", "addr", "swd_khz")
+    if payload["case"].startswith("bulk-"):
+        keys += ("len",)
+    if any(previous.get(k) != payload["params"].get(k) for k in keys):
+        return None
+    if previous.get("interval_ms", 0) != payload["params"].get("interval_ms", 0):
+        return None
+    return value
+
+
+def gate_report(payload: dict, baseline: dict) -> list[tuple[str, bool | None, str]]:
+    """None means there is no comparable baseline. It never counts as a pass."""
+    if not _complete(payload):
+        return [("samples", False, "a complete first pass is required")]
+    rule = GATE_RULES[payload["case"]]
+    metric, op = rule["metric"], rule["op"]
+    current = payload["stats"].get(metric)
+    if not current or not math.isfinite(current) or current < 0:
+        return [(metric, False, "invalid measurement")]
+    checks = []
+    if rule["abs"] is not None:
+        limit = rule["abs"]
+        checks.append((f"{metric} {op} {limit}", current <= limit if op == "<=" else current >= limit,
+                       f"{metric}={current}, absolute"))
+    if rule["factor"] is not None:
+        base = _baseline_value(payload, baseline, metric)
+        if base is None:
+            checks.append((metric, None, "missing, invalid or incompatible baseline"))
+        else:
+            limit = base * rule["factor"]
+            checks.append((f"{metric} {op} {limit:.3f}", current <= limit if op == "<=" else current >= limit,
+                           f"{metric}={current}, {rule['factor']}x baseline {base}"))
+    return checks
 
 
 # --------------------------------------------------------------------------- #
@@ -625,6 +703,10 @@ def main(argv: list[str]) -> int:
                         help="SWD clock in kHz (default 2000)")
     common.add_argument("--target", choices=sorted(TARGET_CFG), default="f4x")
     common.add_argument("--reps", type=int, default=None)
+    common.add_argument("--interval-ms", type=int, default=0,
+                        help="pause between RTT samples, outside the timed operation")
+    common.add_argument("--expect-sha256", type=str.lower,
+                        help="require this SHA-256 for every bulk-read sample")
     common.add_argument("--timeout", type=float, default=120.0,
                         help="per openocd invocation timeout (s)")
     common.add_argument("--retries", type=int, default=1,
@@ -635,6 +717,7 @@ def main(argv: list[str]) -> int:
                         help="USB serial of the host board console (looked up by-id)")
     common.add_argument("--host-console", default=None,
                         help="host console tty (default: auto from by-id)")
+    common.add_argument("--adapter-serial", help="USB serial of the CMSIS-DAP interface")
     common.add_argument("--vid-pid", default="0x303a 0x1002")
     common.add_argument("--dry-run", action="store_true")
     common.add_argument("--out-dir", default="perf_out")
@@ -675,34 +758,48 @@ def main(argv: list[str]) -> int:
             else DEFAULT_READ_ADDR[args.target]
     if args.len is None:
         args.len = DEFAULT_LEN[args.target]
+    if (args.reps <= 0 or args.len <= 0 or args.swd_khz <= 0 or args.retries < 0
+            or args.timeout <= 0 or not math.isfinite(args.timeout)):
+        ap.error("reps, len, swd-khz and timeout must be positive, retries must be nonnegative")
+    if args.interval_ms < 0 or (args.interval_ms and args.case != "rtt"):
+        ap.error("--interval-ms must be nonnegative and is only supported for rtt")
+    if args.expect_sha256 is not None and (
+            args.case != "bulk-read" or not re.fullmatch("[0-9a-f]{64}", args.expect_sha256)):
+        ap.error("--expect-sha256 requires bulk-read and 64 hexadecimal digits")
+    if args.dry_run:
+        sample = {
+            "rtt": _rtt_script(args),
+            "bulk-read": ["init", "halt", "puts \"TARGET_OK\"",
+                          f"dump_image /tmp/x.bin {args.addr} {args.len}", "shutdown"],
+            "bulk-write-ram": ["init", "halt", "puts \"TARGET_OK\"",
+                               f"load_image /tmp/payload.bin {args.addr} bin",
+                               f"verify_image /tmp/payload.bin {args.addr} bin", "shutdown"],
+            "flash-program": ["init", f"program {args.elf} verify reset", "shutdown"],
+        }[args.case]
+        if args.case == "bulk-read" and args.reps == 1 and not args.expect_sha256:
+            sample.insert(-1, f"verify_image /tmp/x.bin {args.addr} bin")
+        print("openocd " + " ".join(shlex.quote(x) for x in with_script(args, sample)))
+        print(f"# reps={args.reps} timeout={args.timeout}s retries={args.retries}")
+        return 0
+
     args.host_console = resolve_serial(args.host_console) if args.host_console else None
     if not args.host_console:
         for name, real in boards()["serial_by_id"].items():
             if args.host_console_serial in name:
                 args.host_console = real
 
-    if args.dry_run:
-        sample = {
-            "rtt": ["init", "halt", 'puts "TARGET_OK"',
-                    'puts "RTT_US=[lindex [time {mdw %s 1} 1] 0]"' % args.addr, "shutdown"],
-            "bulk-read": ["init", "halt", "puts \"TARGET_OK\"",
-                          f"dump_image /tmp/x.bin {args.addr} {args.len}", "shutdown"],
-            "bulk-write-ram": ["init", "halt", "puts \"TARGET_OK\"",
-                               f"load_image /tmp/payload.bin {args.addr} bin", "shutdown"],
-            "flash-program": ["init", f"program {args.elf} verify reset", "shutdown"],
-        }[args.case]
-        print("openocd " + " ".join(shlex.quote(x) for x in with_script(args, sample)))
-        print(f"# reps={args.reps} timeout={args.timeout}s retries={args.retries}")
-        return 0
-
-    started = time.monotonic()
     snap = snapshot(args)
+    started = time.monotonic()
     runner = {"rtt": case_rtt, "bulk-read": case_bulk_read,
               "bulk-write-ram": case_bulk_write_ram,
               "flash-program": case_flash_program}[args.case]
     result = summarise(runner(args))
     print(f"case={result['case']} unit={result['unit']} "
-          f"n={result['stats'].get('n', 0)} attempts={result.get('attempts')}")
+          f"status={result['status']} n={result['ok']}/{result['requested']} "
+          f"attempts={result['attempts']}")
+    sessions = result["sessions"]
+    print(f"  sessions first={sessions['first_rate']:.1%} final={sessions['final_rate']:.1%} "
+          f"longest failed attempts={result['longest_failed_attempts']}")
     if result["stats"].get("n"):
         st = result["stats"]
         print(f"  min={st['min']} p50={st['p50']} mean={st['mean']} "
@@ -711,19 +808,19 @@ def main(argv: list[str]) -> int:
     if result.get("failures"):
         print(f"  failures: {[f.get('status') for f in result['failures']]}")
     payload = write_outputs(result, snap, args, started)
-    if getattr(args, "save_baseline", False):
-        save_baseline(payload)
-    gate_failed = False
-    if getattr(args, "gate", False):
-        checks = gate_report(payload, load_baseline())
-        print("\n== gate ==")
-        for name, passed, detail in checks:
-            print(f"  [{'PASS' if passed else 'FAIL'}] {name}: {detail}")
-        gate_failed = any(not passed for _, passed, _ in checks)
-    ok = bool(result["stats"].get("n"))
-    if gate_failed:
+    if "effective_kibs" in payload:
+        print(f"  effective {payload['effective_kibs']} KiB/s (includes retries and verification)")
+    for check in payload.get("gate", []):
+        print(f"  [{check['status']}] {check['name']}: {check['detail']}")
+    if not _complete(payload) or any(c["status"] != "PASS" for c in payload.get("gate", [])):
         return 2
-    return 0 if ok else 2
+    if args.save_baseline:
+        try:
+            save_baseline(payload)
+        except (OSError, ValueError) as exc:
+            print(f"baseline unchanged: {exc}", file=sys.stderr)
+            return 2
+    return 0
 
 
 if __name__ == "__main__":

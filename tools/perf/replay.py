@@ -1,63 +1,78 @@
-"""Run bridge scenarios on a PC with Python and a C11 compiler. No hardware I/O."""
-
+"""Run the V2 bridge and USB/DAP regression tests without connecting any board."""
 import argparse
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
-
 HERE = Path(__file__).resolve().parent
-COMPONENTS = HERE.parents[1] / "components"
+SRC = HERE.parents[1] / "components"
+
+MOCK = """
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include <assert.h>
+typedef int esp_err_t;
+typedef unsigned TickType_t;
+typedef struct queue *QueueHandle_t;
+#define pdTRUE 1
+#define pdPASS 1
+#define portMAX_DELAY UINT32_MAX
+#define pdMS_TO_TICKS(t) ((t) / 10)
+#define ESP_OK 0
+#define ESP_ERR_NO_MEM -1
+#define ESP_ERR_INVALID_STATE -2
+#define ESP_ERR_NOT_SUPPORTED -3
+#define ESP_FAIL -4
+#define ESP_ERROR_CHECK(e) assert((e) == ESP_OK)
+#define ESP_LOGW(tag,...) ((void)(tag))
+#define ESP_LOGD(tag,...) ((void)(tag))
+#define ESP_LOGE(tag,...) ((void)(tag))
+#define ESP_LOGI(tag,...) ((void)(tag))
+#define CONFIG_WLINK_SWD_RETRIES 5
+#define CONFIG_WLINK_SWD_TIMEOUT_MS 250
+#define CONFIG_WLINK_PEER_WAIT_MS 800
+#define esp_cpu_get_core_id() 0
+int64_t esp_timer_get_time(void);
+QueueHandle_t xQueueCreate(unsigned, size_t);
+int xQueueReceive(QueueHandle_t, void *, TickType_t);
+int xQueueSend(QueueHandle_t, const void *, TickType_t);
+int xTaskCreatePinnedToCore(void (*)(void *), const char *, int, void *, int, void *, int);
+void vTaskDelay(TickType_t);
+"""
 
 
-def section(file: str, start: str, stop: str) -> str:
-    """Compile the implementation under review, keeping compiler diagnostics usable."""
-    source = (COMPONENTS / file).read_text()
-    i = source.index(start)
-    j = source.index(stop, i + len(start))
-    line = source.count("\n", 0, i) + 1
-    return f'#line {line} "{file}"\n' + source[i:j] + "\n"
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--strict", action="store_true", help="exit 1 if a scenario reports ISSUE")
-    args = parser.parse_args()
-    link = "wireless_link/wireless_link.c"
-    usb = "usb_device/eub_vendord.c"
+def test_bridge():
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
-        # Stub types live in replay.c. Use the actual protocol headers and structs.
         (folder / "freertos").mkdir()
-        for header in ("esp_err.h", "sdkconfig.h", "freertos/FreeRTOS.h"):
-            (folder / header).touch()
-        (folder / "link.inc").write_text(
-            section(link, "static const uint8_t s_broadcast_mac", "#if CONFIG_WLINK_DEBUG")
-            + section(link, "static void wlink_learn_peer", "static void wlink_beacon_cb")
-            + section(link, "esp_err_t wlink_register_rx", "#if CONFIG_WLINK_DEBUG")
-            + section(link, "bool wlink_peer_ready", "static const char *wlink_msg_type_str")
-        )
-        (folder / "slave.inc").write_text(
-            section("bridge/bridge_slave.c", "typedef struct {", "static void bridge_on_link_sercmd")
-        )
-        (folder / "host.inc").write_text(
-            section("bridge/bridge_host.c", "typedef struct {", "static void bridge_host_swd_relay_task")
-        )
-        (folder / "usb.inc").write_text(
-            section(usb, "typedef struct {", "static uint16_t eub_vendord_open")
-            + section(usb, "static bool eub_vendord_xfer_cb", "void eub_vendord_start")
-        )
-        includes = ["bridge", "status_led/include", "wireless_link", "wireless_link/include",
-                    "usb_device", "usb_device/include"]
-        binary = folder / "replay"
-        subprocess.run(["cc", "-std=c11", "-Werror", "-I", tmp,
-                        *[f"-I{COMPONENTS / path}" for path in includes],
-                        str(HERE / "replay.c"), "-o", str(binary)], check=True)
-        result = subprocess.run([str(binary)], timeout=10)
-        if result.returncode not in (0, 1):
-            result.check_returncode()
-        return result.returncode if args.strict else 0
+        for name in ("esp_err", "esp_cpu", "esp_log", "esp_timer", "freertos/FreeRTOS",
+                     "freertos/task", "freertos/queue"):
+            (folder / (name + ".h")).touch()
+        (folder / "sdkconfig.h").write_text(MOCK)
+        flags = ["cc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
+                 "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                 "-I", tmp, "-I", str(SRC / "bridge"), "-I", str(SRC / "wireless_link")]
+        for component in ("usb_device", "status_led", "debug_probe", "wireless_link", "target_uart"):
+            flags += ["-I", str(SRC / component / "include")]
+        objects = []
+        for name, role in (("bridge_host", "HOST"), ("bridge_slave", "SLAVE"), ("replay", "HOST")):
+            src = (HERE if name == "replay" else SRC / "bridge") / (name + ".c")
+            obj = folder / (name + ".o")
+            subprocess.run(flags + ["-DCONFIG_BRIDGE_ROLE_WIRELESS_" + role + "=1",
+                                    "-c", src, "-o", obj], check=True)
+            objects.append(obj)
+        exe = folder / "replay"
+        subprocess.run(flags + objects + ["-no-pie", "-o", exe], check=True)
+        subprocess.run([exe], timeout=5, check=True)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--strict", action="store_true", help="compatibility flag, now always strict")
+    parser.parse_args()
+    test_bridge()
+    for test in ("test_usb_host.py", "test_dap_guard.py", "test_bench.py"):
+        subprocess.run([sys.executable, "-B", HERE / test], check=True)

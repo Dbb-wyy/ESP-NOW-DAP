@@ -4,6 +4,7 @@
 #   tools/build_flash.sh                 # build + flash host and slave_c6
 #   tools/build_flash.sh host slave_c6   # explicit variants, serial order
 #   tools/build_flash.sh --no-flash      # build only
+#   tools/build_flash.sh --yes           # explicitly skip flash confirmation
 #   tools/build_flash.sh --no-build      # flash the existing build_r_<v> images
 #   tools/build_flash.sh --dry-run       # print the plan, touch nothing
 #   tools/build_flash.sh --keep-build    # keep the full build tree (no pruning)
@@ -35,6 +36,12 @@ fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 IDF_ENV="${IDF_ENV:-$HOME/.espressif/tools/activate_idf_v6.0.2.sh}"
+cd "$REPO_ROOT" || exit 1
+# Comparison builds opt in to an expected configuration, never silently
+# accept a stale sdkconfig (including a channel such as 11 when expecting 1).
+EXPECTED_RATE=${EXPECTED_RATE:-24}
+EXPECTED_CHANNEL=${EXPECTED_CHANNEL:-1}
+EXPECTED_ADAPTIVE=${EXPECTED_ADAPTIVE:-$([[ "$EXPECTED_RATE" == 24 ]] && echo y || echo n)}
 CAPTURE_SECONDS=8
 DO_BUILD=1
 DO_FLASH=1
@@ -112,6 +119,15 @@ build_variant() {
     echo "   defaults: sdkconfig.defaults;$defaults"
     echo "   log:      ${log#$REPO_ROOT/}"
 
+    local args=(-B "build_r_$v" -D "SDKCONFIG=sdkconfig.r_$v" -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;$defaults")
+    if [[ ! -d "build_r_$v" && ! -e "sdkconfig.r_$v" ]]; then
+        if ((DRY_RUN)); then
+            echo "   (dry-run) idf.py ${args[*]} set-target $chip"
+        elif ! idf.py "${args[@]}" set-target "$chip" > "build_r_$v.settarget.log" 2>&1; then
+            BUILD_RESULT[$v]="build: set-target failed, see build_r_$v.settarget.log"
+            return 1
+        fi
+    fi
     if ((DRY_RUN)); then
         echo "   (dry-run) idf.py -B build_r_$v -D SDKCONFIG=sdkconfig.r_$v \\"
         echo "                     -D SDKCONFIG_DEFAULTS=\"sdkconfig.defaults;$defaults\" build"
@@ -119,10 +135,11 @@ build_variant() {
         return 0
     fi
 
-    idf.py -B "build_r_$v" -D "SDKCONFIG=sdkconfig.r_$v" \
-        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;$defaults" build 2>&1 | tee "$log"
-    if ((${PIPESTATUS[0]} != 0)); then
-        BUILD_RESULT[$v]="build: exit ${PIPESTATUS[0]}"
+    mkdir -p "build_r_$v" || return 1
+    idf.py "${args[@]}" build 2>&1 | tee "$log"
+    local rc=$?
+    if ((rc != 0)); then
+        BUILD_RESULT[$v]="build: exit $rc"
         return 1
     fi
     grep -q "Project build complete" "$log" || {
@@ -131,24 +148,32 @@ build_variant() {
     }
 
     local cfg="$REPO_ROOT/sdkconfig.r_$v"
-    grep -q "CONFIG_IDF_TARGET=\"$chip\"" "$cfg" || {
+    grep -Fxq "CONFIG_IDF_TARGET=\"$chip\"" "$cfg" || {
         BUILD_RESULT[$v]="build: target is not $chip"; return 1; }
-    grep -q "$role" "$cfg" || { BUILD_RESULT[$v]="build: role is not $role"; return 1; }
+    grep -Fxq "$role" "$cfg" || { BUILD_RESULT[$v]="build: role is not $role"; return 1; }
     if [ "$v" != wired ]; then
-        grep -q "CONFIG_WLINK_TX_RATE_24M=y" "$cfg" || {
-            BUILD_RESULT[$v]="build: TX rate is not 24M (silent 1 Mbps build?)"; return 1; }
-        grep -q "CONFIG_WLINK_CHANNEL=1" "$cfg" || {
-            BUILD_RESULT[$v]="build: channel is not 1"; return 1; }
+        grep -Fxq "CONFIG_WLINK_TX_RATE_${EXPECTED_RATE}M=y" "$cfg" || {
+            BUILD_RESULT[$v]="build: expected initial rate ${EXPECTED_RATE}M"; return 1; }
+        grep -Fxq "CONFIG_WLINK_CHANNEL=$EXPECTED_CHANNEL" "$cfg" || {
+            BUILD_RESULT[$v]="build: expected channel $EXPECTED_CHANNEL"; return 1; }
+        local adaptive=n
+        grep -Fxq "CONFIG_WLINK_ADAPTIVE=y" "$cfg" && adaptive=y
+        [[ "$adaptive" == "$EXPECTED_ADAPTIVE" ]] || {
+            BUILD_RESULT[$v]="build: expected adaptive=$EXPECTED_ADAPTIVE"; return 1; }
     fi
 
     # A stale or missing image is a build failure, not a flash problem.
-    [ -s "$REPO_ROOT/build_r_$v/bridge.bin" ] || {
-        BUILD_RESULT[$v]="build: bridge.bin missing"; return 1; }
+    local artifact
+    for artifact in bridge.bin bootloader/bootloader.bin partition_table/partition-table.bin flash_args; do
+        [ -s "build_r_$v/$artifact" ] || {
+            BUILD_RESULT[$v]="build: $artifact missing"; return 1; }
+    done
 
-    idf.py -B "build_r_$v" size > "$REPO_ROOT/build_r_$v/size_skill.log" 2>&1 || {
+    idf.py "${args[@]}" size > "$REPO_ROOT/build_r_$v/size_skill.log" 2>&1 || {
         BUILD_RESULT[$v]="build: size failed"; return 1; }
     local image_size warnings
     image_size="$(grep -o 'Total image size: [0-9]* bytes' "$REPO_ROOT/build_r_$v/size_skill.log" | tail -1 | grep -o '[0-9]*')"
+    [ -n "$image_size" ] || { BUILD_RESULT[$v]="build: size missing"; return 1; }
     warnings="$(grep -c 'warning:' "$log" 2>/dev/null || true)"
     echo "   OK: Total image size ${image_size:-?} bytes, warnings ${warnings:-0}"
     BUILD_RESULT[$v]="ok (${image_size:-?} B, w=${warnings:-0})"
@@ -206,8 +231,10 @@ flash_variant() {
 
     echo
     echo "== flash $v"
+    local confirm=()
+    ((ASSUME_YES)) && confirm=(--yes)
     if ((DRY_RUN)); then
-        echo "   (dry-run) python3 tools/flash.py --variant $v --yes --capture $CAPTURE_SECONDS"
+        echo "   (dry-run) python3 tools/flash.py --variant $v ${confirm[*]} --capture $CAPTURE_SECONDS"
         ((PRUNE)) && echo "   (dry-run) prune build_r_$v to bridge.bin/elf/map + flasher + sdkconfig + logs"
         FLASH_RESULT[$v]="dry-run"
         return 0
@@ -215,7 +242,7 @@ flash_variant() {
 
     local attempt
     for attempt in 1 2; do
-        python3 "$REPO_ROOT/tools/flash.py" --variant "$v" --yes \
+        python3 "$REPO_ROOT/tools/flash.py" --variant "$v" "${confirm[@]}" \
             --capture "$CAPTURE_SECONDS" 2>&1 | tee "$log"
         local rc=${PIPESTATUS[0]}
         ((rc == 0)) && {
@@ -226,7 +253,7 @@ flash_variant() {
             return 0
         }
         # Refusals and identity mismatches are real errors: do not retry them.
-        if grep -Eqi "refus|mismatch|not mapped|stale|different role" "$log"; then
+        if ((rc == 2)) || grep -Eqi "refus|aborted|mismatch|not mapped|stale|different role" "$log"; then
             FLASH_RESULT[$v]="refused (see above)"
             return 1
         fi

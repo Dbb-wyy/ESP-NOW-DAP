@@ -152,7 +152,7 @@ void bridge_on_uart_data(const uint8_t *data, size_t len)
     status_led_notify_activity(STATUS_LED_ACT_SERIAL);
 
 #if BRIDGE_WIRELESS
-    wlink_send(WLINK_CHANNEL_SERIAL, 0, 0, data, len);
+    wlink_send_serial(WLINK_CHANNEL_SERIAL, 0, data, len);
 #else
     usb_device_target_data_received(data, len);
 #endif
@@ -182,20 +182,19 @@ esp_err_t bridge_local_target_start(void)
 
 /*
  * The status LED pulls the link state instead of being told about it, so nothing has to
- * hook into the ESP-NOW callbacks. wlink_link_up() is a passive observation with its own
- * timeout: wlink_peer_ready() must keep meaning "the MAC is known", because the SWD
- * stop-and-wait logic depends on that and would otherwise start flapping.
+ * hook into the ESP-NOW callbacks. A session survives heartbeat timeouts so that
+ * a brief fade does not invalidate the duplicate cache.
  */
 const status_led_link_ops_t k_bridge_led_link_ops = {
     .link_up = wlink_link_up,
 };
 
-void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, uint8_t seq,
+void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t ticket,
                            const uint8_t *payload, size_t len)
 {
     (void)channel;
     (void)sub;
-    (void)seq;
+    if (ticket.generation != wlink_generation()) return;
     status_led_notify_activity(STATUS_LED_ACT_SERIAL);
 
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
@@ -220,7 +219,7 @@ esp_err_t bridge_serial_send(const uint8_t *data, size_t len)
         ESP_LOGD(TAG, "No peer yet, %u serial bytes dropped", (unsigned)len);
         return ESP_OK;  /* not an error: the peer may simply not be up yet */
     }
-    return wlink_send(WLINK_CHANNEL_SERIAL, 0, 0, data, len);
+    return wlink_send_serial(WLINK_CHANNEL_SERIAL, 0, data, len);
 #else
     return target_uart_send(data, len);
 #endif
@@ -236,7 +235,7 @@ esp_err_t bridge_serial_set_baudrate(uint32_t baud)
         ESP_LOGD(TAG, "No peer yet, baudrate %" PRIu32 " not forwarded", baud);
         return ESP_OK;
     }
-    return wlink_send(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_CODING, 0, payload, sizeof(payload));
+    return wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_CODING, payload, sizeof(payload));
 #else
     return target_uart_set_baudrate(baud);
 #endif
@@ -251,7 +250,7 @@ esp_err_t bridge_serial_set_line_state(bool dtr, bool rts)
         ESP_LOGD(TAG, "No peer yet, DTR/RTS not forwarded");
         return ESP_OK;
     }
-    return wlink_send(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE, 0, payload, sizeof(payload));
+    return wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE, payload, sizeof(payload));
 #else
     return bridge_apply_line_state(dtr, rts);
 #endif
@@ -267,9 +266,13 @@ static const usb_device_ops_t k_bridge_usb_ops = {
     .serial_set_baudrate = bridge_serial_set_baudrate,
     .serial_set_line_state = bridge_serial_set_line_state,
     .probe_init = bridge_probe_init,
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    .probe_exchange = bridge_probe_exchange,
+#else
     .probe_process_data = bridge_probe_process_data,
     .probe_get_data_to_send = bridge_probe_get_data_to_send,
     .probe_free_sent_data = bridge_probe_free_sent_data,
+#endif
     .probe_handle_command = bridge_probe_handle_command,
     .probe_get_proto_caps = bridge_probe_get_proto_caps,
     .probe_handle_esp32_tdi_bootstrapping = bridge_probe_handle_esp32_tdi_bootstrapping,

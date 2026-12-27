@@ -300,24 +300,13 @@ menu "END-config"
             prompt "ESP-NOW transmit rate for the unicast frames"
             default WLINK_TX_RATE_1M
             help
-                ESP-NOW transmits at 1 Mbps (802.11b, long preamble) unless told
-                otherwise, which costs about one millisecond of airtime per 64 byte
-                DAP packet. The SWD relay is limited by that airtime, not by the
-                radio hardware, so a faster rate shortens every wireless round trip.
+                Initial unicast rate. Both transmitters can adapt independently.
+                Disable adaptation for controlled comparisons.
 
-                The price is margin: a faster rate needs less airtime but also
-                survives less interference, so a weak signal that 1 Mbps still
-                carries may be lost. Both devices of a pair must use the same rate.
-
-                Measured on the ESP32-S3 host + ESP32-C6 slave pair at channel 1,
-                flashing a 16 KiB image over the SWD relay: 54 Mbps lost a request
-                frame in 9 of 10 runs (openocd then fails and retries), 24 Mbps and
-                11 Mbps lost none in 10 and 5 runs. The wireless round trip is
-                dominated by the per packet SWD and USB work, so 54 Mbps was not
-                faster even when it worked: 24 Mbps is the recommended setting for
-                the two wireless roles, 1 Mbps stays the default for a link that has
-                to work at range.
-
+            config WLINK_TX_RATE_6M
+                bool "6 Mbps (802.11g)"
+            config WLINK_TX_RATE_12M
+                bool "12 Mbps (802.11g)"
             config WLINK_TX_RATE_1M
                 bool "1 Mbps (default, most robust)"
             config WLINK_TX_RATE_11M
@@ -328,48 +317,38 @@ menu "END-config"
                 bool "54 Mbps (802.11g, shortest airtime, loses frames on this link)"
         endchoice
 
-        config WLINK_SWD_TIMEOUT_MS
-            int "CMSIS-DAP response timeout (ms)"
-            default 250
+        config WLINK_ADAPTIVE
+            bool "Adapt the unicast rate to MAC delivery feedback"
+            default y
+            depends on WLINK_TX_RATE_24M
             help
-                How long the wireless host waits for a DAP response from the slave
-                before retransmitting the request.
+                Start at 24 Mbps. Fall back via 12, 6 and 1 after consecutive
+                failures, and try the next higher rate after sustained success.
+
+        config WLINK_STATS
+            bool "Report link, DAP and memory counters every five seconds"
+            default y
+            depends on !BRIDGE_ROLE_WIRED
+
+        config WLINK_SWD_TIMEOUT_MS
+            int "Maximum individual DAP wait (ms)"
+            range 20 500
+            default 250
 
         config WLINK_SWD_RETRIES
-            int "CMSIS-DAP request retransmissions"
+            int "Total attempts for the same DAP transaction"
             range 1 10
-            default 3
-            help
-                Number of times a DAP request is (re)sent before the relay gives up.
-                Giving up lets OpenOCD time out and retry at a higher level.
+            default 5
 
         config WLINK_PEER_WAIT_MS
-            int "How long the wireless host waits for the link to pair (ms)"
-            default 2000
-            help
-                A board that has just been reset does not know its peer yet, while the
-                host tool sends its first command as soon as the USB device enumerates
-                and gives up if that command is not answered. Before sending a DAP
-                request the relay waits up to this long for the link to pair, so the
-                request can go out as an acknowledged unicast frame.
-
-                After the wait the request is still sent (as a broadcast, which the
-                slave receives as well), so this only trades a little latency at
-                start-up for reliability.
+            int "Initial pairing wait (ms)"
+            range 0 1200
+            default 800
 
         config WLINK_PEER_TIMEOUT_MS
-            int "Peer considered lost after (ms)"
-            range 500 60000
+            int "Unicast liveness timeout (ms)"
+            range 1500 60000
             default 3000
-            help
-                A peer that has been heard from more than this long ago is reported as
-                lost, which turns the status LED yellow. Beacons arrive once per second,
-                so the default tolerates two missed beacons before declaring the link
-                down.
-
-                This only feeds the status LED. The SWD relay keeps using
-                WLINK_PEER_WAIT_MS and the response timeout above, so a link that is
-                merely slow is not torn down.
 
     endmenu
 
@@ -435,13 +414,13 @@ menu "END-config"
         config WLINK_DEBUG_LINK_TEST
             bool "Debug: send a link test line from the slave every second"
             default n
-            depends on !BRIDGE_ROLE_WIRED
+            depends on BRIDGE_ROLE_WIRELESS_SLAVE
             help
                 Debug aid for the wireless link itself.
 
                 When enabled, the wireless slave sends the text "connected N" (N counting
                 up from 1) to the host once per second, as soon as it has discovered its
-                peer. The line travels as WLINK_MSG_SERIAL, so it takes exactly the same
+                peer. The line travels as WL_SERIAL, so it takes exactly the same
                 path as the tunnelled UART data: it shows up on the serial port of the USB
                 side and is also logged on the slave console.
 
@@ -450,8 +429,7 @@ menu "END-config"
                 the radio. Turn this off for normal use: the test text is injected into the
                 UART tunnel and the log costs one line per second.
 
-                Only the slave sends; enabling it on the host build only reports that the
-                host has nothing to send.
+                Only the slave sends; enabling it on the slave also exercises the UART TX queue.
 
     endmenu
 

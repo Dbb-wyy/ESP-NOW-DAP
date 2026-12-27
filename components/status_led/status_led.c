@@ -483,8 +483,9 @@ void status_led_notify_activity(status_led_activity_t act) {
         return;
     }
 
-    /* | 1u keeps the stamp away from 0, which is the "never" marker. */
-    const uint32_t stamp = now_ms() | 1u;
+    /* Keep zero reserved. Rounding up would look expired in the same millisecond. */
+    const uint32_t now = now_ms();
+    const uint32_t stamp = now ? now : UINT32_MAX;
     s_activity_ms[act] = stamp;
 
     if (act == STATUS_LED_ACT_SWD && s_swd_session) {
@@ -494,7 +495,7 @@ void status_led_notify_activity(status_led_activity_t act) {
 
 void status_led_notify_swd_session(bool active) {
     if (active) {
-        s_swd_session_ms = now_ms() | 1u;
+        s_swd_session_ms = now_ms();
         s_swd_session = true;
         return;
     }

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <stdbool.h>
 #include "compiler.h"
 #include "hal/gpio_ll.h"
 #include "sdkconfig.h"
@@ -24,50 +25,9 @@
 #define GPIO_SWCLK CONFIG_DEBUG_PROBE_GPIO_TCK
 #define GPIO_SWDIO CONFIG_DEBUG_PROBE_GPIO_TMS
 
-/* GPIO bundle mask values for high-speed operations */
-/* SWD io pin mask values */
-#define GPIO_SWDIO_MASK 0x01 /* bundle_io_gpios[0] */ /* input/output */
-#define GPIO_SWDIO_MAX_MASK 0x02 /* will be used as io array size */
-
-/* SWD out pin mask values */
-#define GPIO_SWCLK_MASK 0x01       /* bundle_out_gpios[0] */
-#define GPIO_SWD_BLINK_MASK 0x02   /* bundle_out_gpios[1] */
-#define GPIO_SWD_OUT_MAX_MASK 0x04 /* will be used as out array size */
-#define GPIO_SWDIO_OUT_MASK                                                    \
-    0x04 /* will not be in the out array, but it should follow the previous    \
-            pin mask */
-
-/* JTAG out pin mask values */
-#define GPIO_TCK_MASK 0x01
-#define GPIO_TDI_MASK 0x02
-#define GPIO_TMS_MASK 0x04
-#define GPIO_TMS_TDI_MASK 0x06
-
-/* JTAG input pin mask values */
-#define GPIO_TDO_MASK 0x01
-
-/* Debug pins - JTAG */
-#define GPIO_TDI CONFIG_DEBUG_PROBE_GPIO_TDI
-#define GPIO_TDO CONFIG_DEBUG_PROBE_GPIO_TDO
-#define GPIO_TCK CONFIG_DEBUG_PROBE_GPIO_TCK
-#define GPIO_TMS CONFIG_DEBUG_PROBE_GPIO_TMS
-
-/* Debug pins - SWD */
-#define GPIO_SWCLK CONFIG_DEBUG_PROBE_GPIO_TCK
-#define GPIO_SWDIO CONFIG_DEBUG_PROBE_GPIO_TMS
-
-/* GPIO bundle mask values for high-speed operations */
-/* SWD io pin mask values */
-#define GPIO_SWDIO_MASK 0x01 /* bundle_io_gpios[0] */ /* input/output */
-#define GPIO_SWDIO_MAX_MASK 0x02 /* will be used as io array size */
-
-/* SWD out pin mask values */
-#define GPIO_SWCLK_MASK 0x01       /* bundle_out_gpios[0] */
-#define GPIO_SWD_BLINK_MASK 0x02   /* bundle_out_gpios[1] */
-#define GPIO_SWD_OUT_MAX_MASK 0x04 /* will be used as out array size */
-#define GPIO_SWDIO_OUT_MASK                                                    \
-    0x04 /* will not be in the out array, but it should follow the previous    \
-            pin mask */
+/* SWCLK is the only dedicated SWD output. SWDIO uses the first input. */
+#define GPIO_SWCLK_MASK 0x01
+#define GPIO_SWDIO_MASK 0x01
 
 /* JTAG out pin mask values */
 #define GPIO_TCK_MASK 0x01
@@ -91,7 +51,7 @@ void debug_probe_init_jtag_pins(void);
 /**
  * @brief Initialize debug GPIO pins for SWD mode
  */
-void debug_probe_init_swd_pins(void);
+bool debug_probe_init_swd_pins(void);
 
 /**
  * @brief Reset and cleanup debug GPIO pins
@@ -101,8 +61,6 @@ void debug_probe_reset_pins(void);
 /* High-performance inline GPIO functions for debug operations */
 
 __STATIC_FORCEINLINE void debug_probe_swdio_out_enable(void) {
-    // REG_WRITE(GPIO_FUNC0_OUT_SEL_CFG_REG + (GPIO_SWDIO * 4),
-    // dedic_gpio_conf);
     gpio_ll_output_enable(dedic_gpio_dev, GPIO_SWDIO);
 }
 
@@ -112,7 +70,7 @@ __STATIC_FORCEINLINE void debug_probe_swdio_out_disable(void) {
 }
 
 __STATIC_FORCEINLINE int debug_probe_swdio_read(void) {
-    return dedic_gpio_cpu_ll_read_in();
+    return dedic_gpio_cpu_ll_read_in() & GPIO_SWDIO_MASK;
 }
 
 __STATIC_FORCEINLINE void debug_probe_swclk_set(void) {
@@ -124,18 +82,14 @@ __STATIC_FORCEINLINE void debug_probe_swclk_clr(void) {
 }
 
 __STATIC_FORCEINLINE void debug_probe_swdio_set(void) {
-    // dedic_gpio_cpu_ll_write_mask(GPIO_SWDIO_OUT_MASK, GPIO_SWDIO_OUT_MASK);
     gpio_ll_set_level(dedic_gpio_dev, GPIO_SWDIO, 1);
 }
 
 __STATIC_FORCEINLINE void debug_probe_swdio_clr(void) {
-    // dedic_gpio_cpu_ll_write_mask(GPIO_SWDIO_OUT_MASK, 0);
     gpio_ll_set_level(dedic_gpio_dev, GPIO_SWDIO, 0);
 }
 
 __STATIC_FORCEINLINE void debug_probe_swdio_write(int val) {
-    // dedic_gpio_cpu_ll_write_mask(GPIO_SWDIO_OUT_MASK, (val & 0x01) ?
-    // GPIO_SWDIO_OUT_MASK : 0);
     gpio_ll_set_level(dedic_gpio_dev, GPIO_SWDIO, (val & 0x1) ? 1 : 0);
 }
 

@@ -1,439 +1,420 @@
-/*
- * SPDX-FileCopyrightText: 2026 Dbb
- *
- * SPDX-License-Identifier: Apache-2.0
- */
-
-#include <stdio.h>
-#include <string.h>
-
+// SPDX-License-Identifier: Apache-2.0
 #include "sdkconfig.h"
+#if !CONFIG_BRIDGE_ROLE_WIRED
+#include <inttypes.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include "esp_idf_version.h"
 #include "esp_log.h"
-#include "esp_err.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "esp_now.h"
+#include "esp_mac.h"
+#include "esp_random.h"
+#include "esp_system.h"
 #include "esp_netif.h"
 #include "esp_event.h"
 #include "nvs_flash.h"
-#include "esp_timer.h"
-#include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/semphr.h"
 #include "freertos/task.h"
-
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "wireless_link.h"
 #include "wireless_link_priv.h"
+#include "wlink_pair.h"
 
 static const char *TAG = "wlink";
+static const uint8_t broadcast[6] = {255,255,255,255,255,255};
+static uint8_t peer[6], own[6];
+static bool learned;
+static wlink_role_t role;
+static wl_session_t session;
+static atomic_uint generation, last_live;
+static _Atomic(wlink_rx_cb_t) handlers[WLINK_CHANNEL_COUNT];
+static SemaphoreHandle_t tx_lock, tx_idle;
+static QueueHandle_t rx_queue, uart_queue, serial_tx;
+static atomic_int feedback;
+static atomic_uint rate;
+static atomic_uint mac_ok, mac_fail, rejected, rx_drop, tx_fail;
+static atomic_uint dap_ok, dap_fail, retransmits, slowest, uart_drop;
+static atomic_int rssi, beacon_rssi;
+static uint32_t serial_id, serial_last;
+static wl_rate_t adaptive = { .index = 3 };
 
-/* Human readable message type for internal logs only: the type enum is private. */
-static const char *wlink_msg_type_str(wlink_msg_type_t type);
+typedef struct {
+    uint8_t src[6], dst[6], bytes[WL_MTU];
+    int8_t rssi;
+    uint16_t size;
+} rx_frame_t;
 
-static const uint8_t s_broadcast_mac[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+typedef struct {
+    wlink_ticket_t ticket;
+    uint8_t type, sub, data[WL_PAYLOAD];
+    uint16_t size;
+} serial_frame_t;
 
-static wlink_role_t s_role = WLINK_ROLE_NONE;
-static wlink_rx_cb_t s_rx_cb[WLINK_CHANNEL_COUNT];
-static SemaphoreHandle_t s_tx_mutex;
-
-static uint8_t s_peer_mac[ESP_NOW_ETH_ALEN];
-static volatile bool s_peer_ready;
-static uint8_t s_seq;
-static esp_timer_handle_t s_beacon_timer;
-
-/*
- * Liveness of the link, kept only for the status LED.
- *
- * s_peer_ready answers "do we know where the peer is", which stays true across a long
- * silence and drives the SWD retransmission. The LED needs the other question - "was the
- * peer heard from recently" - so the receive callback stamps every frame that comes from
- * the peer MAC and the timeout is applied when somebody asks. 0 means "never heard from";
- * real stamps are ORed with 1 so they can never collide with it.
- */
-static volatile uint32_t s_peer_last_seen_ms;
-
-static uint32_t wlink_now_ms(void)
+static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
 }
 
-#if CONFIG_WLINK_DEBUG_LINK_TEST
-static esp_err_t wlink_start_debug_task(void);
-#endif
-
-/* Bit rate picked in Kconfig, printed once when the peer becomes known. */
-#if CONFIG_WLINK_TX_RATE_11M
-#define WLINK_TX_RATE_MBPS 11
-#elif CONFIG_WLINK_TX_RATE_24M
-#define WLINK_TX_RATE_MBPS 24
-#elif CONFIG_WLINK_TX_RATE_54M
-#define WLINK_TX_RATE_MBPS 54
-#else
-#define WLINK_TX_RATE_MBPS 1
-#endif
-
-/*
- * ESP-NOW sends at 1 Mbps unless a per-peer rate is configured, which spends about a
- * millisecond of airtime per 64 byte DAP packet. The SWD relay is limited by that
- * airtime rather than by the radio, so a faster rate shortens every wireless round
- * trip. Only unicast peers are configured here: broadcast frames (beacons, and the
- * first frames sent before the peer is discovered) keep the default rate.
- */
-static void wlink_set_tx_rate(const uint8_t mac[ESP_NOW_ETH_ALEN])
+uint32_t wlink_generation(void) { return atomic_load(&generation); }
+bool wlink_peer_ready(void) { return wlink_generation() != 0; }
+bool wlink_link_up(void)
 {
-    esp_now_rate_config_t rate = {
-        .phymode = WIFI_PHY_MODE_11B,
-        .rate = WIFI_PHY_RATE_1M_L,
-        .ersu = false,
-        .dcm = false,
-    };
-
-#if CONFIG_WLINK_TX_RATE_11M
-    rate.rate = WIFI_PHY_RATE_11M_S;
-#elif CONFIG_WLINK_TX_RATE_24M
-    rate.phymode = WIFI_PHY_MODE_11G;
-    rate.rate = WIFI_PHY_RATE_24M;
-#elif CONFIG_WLINK_TX_RATE_54M
-    rate.phymode = WIFI_PHY_MODE_11G;
-    rate.rate = WIFI_PHY_RATE_54M;
-#endif
-
-    const esp_err_t err = esp_now_set_peer_rate_config(mac, &rate);
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Cannot set the ESP-NOW rate for " MACSTR ": %s",
-                 MAC2STR(mac), esp_err_to_name(err));
-        return;
-    }
-
-    ESP_LOGI(TAG, "ESP-NOW transmit rate for " MACSTR ": %d Mbps",
-             MAC2STR(mac), WLINK_TX_RATE_MBPS);
+    uint32_t live = wlink_generation();
+    uint32_t stamp = atomic_load(&last_live);
+    return wl_live(live, now_ms(), stamp, CONFIG_WLINK_PEER_TIMEOUT_MS);
 }
 
-static esp_err_t wlink_add_peer(const uint8_t mac[ESP_NOW_ETH_ALEN])
+static unsigned initial_rate(void)
 {
-    esp_now_peer_info_t peer = {
-        .channel = CONFIG_WLINK_CHANNEL,
-        .ifidx = WIFI_IF_STA,
-        .encrypt = false,
-    };
-    memcpy(peer.peer_addr, mac, ESP_NOW_ETH_ALEN);
+#if CONFIG_WLINK_TX_RATE_24M
+    return 24;
+#elif CONFIG_WLINK_TX_RATE_6M
+    return 6;
+#elif CONFIG_WLINK_TX_RATE_12M
+    return 12;
+#elif CONFIG_WLINK_TX_RATE_11M
+    return 11;
+#elif CONFIG_WLINK_TX_RATE_54M
+    return 54;
+#else
+    return 1;
+#endif
+}
 
-    esp_err_t err = esp_now_add_peer(&peer);
-    if (err == ESP_ERR_ESPNOW_EXIST) {
-        return ESP_OK;
+static esp_err_t apply_rate(unsigned mbps)
+{
+    esp_now_rate_config_t cfg = {.phymode = WIFI_PHY_MODE_11G};
+    switch (mbps) {
+    case 1: cfg.phymode = WIFI_PHY_MODE_11B; cfg.rate = WIFI_PHY_RATE_1M_L; break;
+    case 11: cfg.phymode = WIFI_PHY_MODE_11B; cfg.rate = WIFI_PHY_RATE_11M_S; break;
+    case 6: cfg.rate = WIFI_PHY_RATE_6M; break;
+    case 12: cfg.rate = WIFI_PHY_RATE_12M; break;
+    case 24: cfg.rate = WIFI_PHY_RATE_24M; break;
+    case 54: cfg.rate = WIFI_PHY_RATE_54M; break;
+    default: return ESP_ERR_INVALID_ARG;
+    }
+    esp_err_t err = esp_now_set_peer_rate_config(peer, &cfg);
+    if (err == ESP_OK) {
+        rate = mbps;
+        ESP_LOGI(TAG, "ESP-NOW transmit rate for " MACSTR ": %u Mbps", MAC2STR(peer), mbps);
     }
     return err;
 }
 
-static void wlink_learn_peer(const uint8_t mac[ESP_NOW_ETH_ALEN])
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
+static void on_sent(const esp_now_send_info_t *info, esp_now_send_status_t status)
 {
-    if (s_peer_ready) {
-        return;
+    const uint8_t *dest = info ? info->des_addr : NULL;
+#else
+static void on_sent(const uint8_t *dest, esp_now_send_status_t status)
+{
+#endif
+    if (dest && memcmp(dest, broadcast, 6)) {
+        const bool ok = status == ESP_NOW_SEND_SUCCESS;
+        if (ok) mac_ok++;
+        else mac_fail++;
+        feedback = ok ? 1 : -1;
     }
-
-    if (wlink_add_peer(mac) != ESP_OK) {
-        ESP_LOGE(TAG, "Cannot add peer " MACSTR, MAC2STR(mac));
-        return;
-    }
-
-    /* The peer entry exists now, so the Kconfig rate can be applied to it. */
-    wlink_set_tx_rate(mac);
-
-    memcpy(s_peer_mac, mac, ESP_NOW_ETH_ALEN);
-    s_peer_ready = true;
-    s_peer_last_seen_ms = wlink_now_ms() | 1u;
-
-    /*
-     * Keep beaconing once the peer is known.
-     *
-     * A peer that reboots forgets us, and it can only rediscover us from a frame
-     * that we send. Stopping the beacons here left such a peer unpaired until we
-     * happened to have payload for it, which is exactly the case right after a
-     * reset when nothing is being typed into the serial port yet.
-     *
-     * One small broadcast frame per second costs nothing next to the traffic the
-     * link carries once it is in use, and it makes either side recover from a
-     * reset on its own.
-     */
-    ESP_LOGI(TAG, "Peer discovered: " MACSTR " (peer role: %s), still beaconing every %d ms",
-             MAC2STR(s_peer_mac), s_role == WLINK_ROLE_HOST ? "slave" : "host",
-             WLINK_BEACON_INTERVAL_MS);
+    xSemaphoreGive(tx_idle);
 }
 
-/* Runs in the Wi-Fi task: this must not block. */
-static void wlink_recv_cb(const esp_now_recv_info_t *info, const uint8_t *data, int len)
+/* Only one physical TX at a time, including discovery. The callback releases
+ * the slot. Wait for it before changing PHY settings or starting another TX. */
+static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
+                          uint64_t destination, const void *data, size_t len)
 {
-    if (len < WLINK_HDR_LEN) {
-        return;
+    const TickType_t timeout = pdMS_TO_TICKS(30) + 1;
+    if (len > WL_PAYLOAD || (len && !data)) return ESP_ERR_INVALID_ARG;
+    if (xSemaphoreTake(tx_lock, timeout) != pdTRUE) return ESP_ERR_TIMEOUT;
+    esp_err_t err = ESP_ERR_INVALID_STATE;
+    bool unicast = type != WL_HELLO;
+    if (type >= WL_SERIAL) {
+        if (!ticket.generation || ticket.generation != generation) goto finish;
+        destination = session.remote;
+        if (type != WL_DAP) {
+            if (serial_id == UINT32_MAX) goto finish;
+            ticket.id = ++serial_id;
+        }
     }
-
-    const wlink_hdr_t *hdr = (const wlink_hdr_t *)data;
-
-    /* Only pair with the opposite role, so a second host cannot hijack a slave. */
-    if (hdr->role == (uint8_t)s_role || hdr->role == (uint8_t)WLINK_ROLE_NONE) {
-        return;
+    wl_header_t header = {type, role, sub, len, session.local, destination, ticket.id};
+    if (!wl_valid(&header)) goto finish;
+    if (xSemaphoreTake(tx_idle, timeout) != pdTRUE) {
+        err = ESP_ERR_TIMEOUT;
+        goto finish;
     }
-
-    if (!s_peer_ready && info->src_addr) {
-        wlink_learn_peer(info->src_addr);
+    int previous = atomic_exchange(&feedback, 0);
+#if !CONFIG_WLINK_ADAPTIVE
+    (void)previous;
+    (void)adaptive;
+#else
+    if (previous) {
+        unsigned new_rate = wl_rate_update(&adaptive, previous > 0);
+        if (new_rate != rate && apply_rate(new_rate) != ESP_OK)
+            ESP_LOGW(TAG, "rate update failed");
     }
+#endif
+    uint8_t buf[WL_MTU];
+    wl_encode(buf, &header);
+    if (len) memcpy(buf + WL_HEADER, data, len);
+    err = esp_now_send(unicast ? peer : broadcast, buf, WL_HEADER + len);
+    if (err != ESP_OK) xSemaphoreGive(tx_idle);
+finish:
+    if (err != ESP_OK) tx_fail++;
+    xSemaphoreGive(tx_lock);
+    return err;
+}
 
-    /* Every frame from the peer, beacons included, proves the link is still alive. */
-    if (s_peer_ready && info->src_addr && memcmp(info->src_addr, s_peer_mac, ESP_NOW_ETH_ALEN) == 0) {
-        s_peer_last_seen_ms = wlink_now_ms() | 1u;
+esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *data, size_t len)
+{
+    return transmit(WL_DAP, 0, ticket, 0, data, len);
+}
+
+esp_err_t wlink_send_serial(wlink_channel_t channel, uint8_t sub, const void *data, size_t len)
+{
+    if ((channel != WLINK_CHANNEL_SERIAL && channel != WLINK_CHANNEL_SERIAL_CMD) ||
+        !data || !len) return ESP_ERR_INVALID_ARG;
+    wlink_ticket_t ticket = {.generation = wlink_generation()};
+    if (!ticket.generation) return ESP_ERR_INVALID_STATE;
+    uint8_t type = channel == WLINK_CHANNEL_SERIAL ? WL_SERIAL : WL_CONTROL;
+    const uint8_t *src = data;
+    while (len) {
+        size_t n = len < WL_PAYLOAD ? len : WL_PAYLOAD;
+        /* Never wait for Wi-Fi inside the USB/target UART callback. */
+        serial_frame_t item = {.type = type, .sub = sub, .ticket = ticket, .size = n};
+        memcpy(item.data, src, n);
+        if (!xQueueSend(serial_tx, &item, 0)) {
+            uart_drop++;
+            return ESP_ERR_NO_MEM;
+        }
+        src += n;
+        len -= n;
     }
+    return ESP_OK;
+}
 
-    if (hdr->type == WLINK_MSG_BEACON || hdr->type >= WLINK_MSG_MAX) {
-        return;
-    }
-
-    const wlink_channel_t channel = WLINK_CHANNEL_FROM_MSG(hdr->type);
-    if ((unsigned)channel >= WLINK_CHANNEL_COUNT) {
-        return;
-    }
-
-    wlink_rx_cb_t cb = s_rx_cb[channel];
-    if (cb) {
-        cb(channel, hdr->sub, hdr->seq, data + WLINK_HDR_LEN, (size_t)(len - WLINK_HDR_LEN));
+static void serial_sender(void *arg)
+{
+    serial_frame_t msg;
+    while (true) {
+        if (!xQueueReceive(serial_tx, &msg, portMAX_DELAY)) continue;
+        if (transmit(msg.type, msg.sub, msg.ticket, 0, msg.data, msg.size) != ESP_OK)
+            uart_drop++;
     }
 }
 
-static void wlink_beacon_cb(void *arg)
+static void on_receive(const esp_now_recv_info_t *info, const uint8_t *p, int len)
 {
-    (void)arg;
-
-    uint8_t frame[WLINK_HDR_LEN] = { WLINK_MSG_BEACON, (uint8_t)s_role, 0, 0 };
-    esp_now_send(s_broadcast_mac, frame, sizeof(frame));
+    if (!info || !info->src_addr || !info->des_addr || !p || len < WL_HEADER ||
+        len > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != 2) return;
+    rx_frame_t item = {.size = len, .rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0};
+    memcpy(item.src, info->src_addr, 6);
+    memcpy(item.dst, info->des_addr, 6);
+    memcpy(item.bytes, p, len);
+    if (xQueueSend(rx_queue, &item, 0) != pdTRUE) rx_drop++;
 }
 
-esp_err_t wlink_init(wlink_role_t role)
+static void uart_worker(void *arg)
 {
-    if (role == WLINK_ROLE_NONE) {
-        return ESP_ERR_INVALID_ARG;
+    serial_frame_t r;
+    while (true) {
+        if (!xQueueReceive(uart_queue, &r, portMAX_DELAY)) continue;
+        if (r.ticket.generation != generation) continue;
+        wlink_channel_t ch = r.type == WL_SERIAL ? WLINK_CHANNEL_SERIAL : WLINK_CHANNEL_SERIAL_CMD;
+        wlink_rx_cb_t cb = handlers[ch];
+        if (cb) cb(ch, r.sub, r.ticket, r.data, r.size);
+        else uart_drop++;
     }
-    if (s_role != WLINK_ROLE_NONE) {
-        ESP_LOGW(TAG, "Already initialised");
-        return ESP_OK;
+}
+
+static esp_err_t add_peer(const uint8_t *mac, bool encrypted)
+{
+    esp_now_peer_info_t r = {.channel = CONFIG_WLINK_CHANNEL, .ifidx = WIFI_IF_STA, .encrypt = encrypted};
+    memcpy(r.peer_addr, mac, 6);
+    if (encrypted) memcpy(r.lmk, link_lmk, sizeof(r.lmk));
+    return esp_now_add_peer(&r);
+}
+
+/* Only the link worker mutates the session. Remote boot changes are committed
+ * under tx_lock so a queued response cannot cross over into the new session. */
+static void discover(const rx_frame_t *rx, const wl_header_t *h)
+{
+    if (!learned) {
+        if (add_peer(rx->src, true) != ESP_OK) return;
+        memcpy(peer, rx->src, 6);
+        learned = true;
+        if (apply_rate(initial_rate()) != ESP_OK) ESP_LOGW(TAG, "rate setting failed");
     }
+    beacon_rssi = rx->rssi;
+    session.candidate = h->sender;
+    do { session.challenge = esp_random(); } while (!session.challenge);
+    transmit(WL_PING, 0, (wlink_ticket_t){0, session.challenge}, h->sender, NULL, 0);
+}
 
-    s_role = role;
-
-    s_tx_mutex = xSemaphoreCreateMutex();
-    if (!s_tx_mutex) {
-        return ESP_ERR_NO_MEM;
+static void dispatch(const rx_frame_t *rx)
+{
+    wl_header_t h;
+    if (!wl_decode(&h, rx->bytes, rx->size, role) ||
+        !wl_route(&h, rx->src, rx->dst, own, learned ? peer : NULL, LINK_GROUP)) {
+        rejected++;
+        return;
     }
+    if (h.type == WL_HELLO) {
+        discover(rx, &h);
+        return;
+    }
+    if (h.receiver != session.local) {
+        rejected++;
+        return;
+    }
+    if (h.type == WL_PING) {
+        transmit(WL_PONG, 0, (wlink_ticket_t){0, h.id}, h.sender, NULL, 0);
+        return;
+    }
+    if (h.type == WL_PONG) {
+        bool changed = h.sender != session.remote;
+        xSemaphoreTake(tx_lock, portMAX_DELAY);
+        bool accepted = wl_accept_pong(&session, &h);
+        if (accepted) {
+            rssi = rx->rssi;
+            last_live = now_ms();
+            if (changed) {
+                serial_last = 0;
+                generation++;
+            }
+        }
+        xSemaphoreGive(tx_lock);
+        if (accepted && changed)
+            ESP_LOGI(TAG, "Peer discovered: " MACSTR " v2 session=%u", MAC2STR(peer), (unsigned)generation);
+        return;
+    }
+    if (!wl_data_matches(&session, &h)) {
+        rejected++;
+        return;
+    }
+    rssi = rx->rssi;
+    const uint8_t *data = rx->bytes + WL_HEADER;
+    wlink_ticket_t ticket = {generation, h.id};
+    if (h.type == WL_DAP) {
+        wlink_rx_cb_t cb = handlers[WLINK_CHANNEL_SWD];
+        if (cb) cb(WLINK_CHANNEL_SWD, 0, ticket, data, h.size);
+        else rx_drop++;
+        return;
+    }
+    if (h.id <= serial_last) {
+        rejected++;
+        return;
+    }
+    serial_last = h.id;
+    serial_frame_t msg = {.type = h.type, .sub = h.sub, .ticket = ticket, .size = h.size};
+    memcpy(msg.data, data, h.size);
+    if (!xQueueSend(uart_queue, &msg, 0)) uart_drop++;
+}
 
-    /* Wi-Fi keeps its calibration data in NVS. */
+void wlink_report_transaction(bool success, unsigned attempts, int64_t elapsed_us)
+{
+    if (success) {
+        dap_ok++;
+        if (role == WLINK_ROLE_HOST) last_live = now_ms();
+    } else {
+        dap_fail++;
+    }
+    if (attempts > 1) retransmits += attempts - 1;
+    unsigned peak = atomic_load(&slowest);
+    while (elapsed_us > peak &&
+           !atomic_compare_exchange_weak(&slowest, &peak, (unsigned)elapsed_us)) {}
+}
+
+static void report(void)
+{
+#if CONFIG_WLINK_STATS
+    ESP_LOGI(TAG, "v2 gen=%u up=%d rate=%u unicast_dbm=%d beacon_dbm=%d mac_ok=%u mac_fail=%u "
+             "tx_err=%u rx_drop=%u rejected=%u uart_drop=%u dap_ok=%u dap_fail=%u retry=%u peak_us=%u "
+             "heap_min=%u link_stack_min=%u",
+             (unsigned)generation, wlink_link_up(), (unsigned)rate, (int)rssi, (int)beacon_rssi,
+             (unsigned)mac_ok, (unsigned)mac_fail, (unsigned)tx_fail, (unsigned)rx_drop,
+             (unsigned)rejected, (unsigned)uart_drop, (unsigned)dap_ok, (unsigned)dap_fail,
+             (unsigned)retransmits, atomic_exchange(&slowest, 0),
+             (unsigned)esp_get_minimum_free_heap_size(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+#endif
+}
+
+static void link_worker(void *arg)
+{
+    uint32_t beacon_ms = now_ms() - 1000, stats_ms = now_ms();
+    uint32_t jitter = 0;
+#if CONFIG_WLINK_DEBUG_LINK_TEST && CONFIG_BRIDGE_ROLE_WIRELESS_SLAVE
+    uint32_t test_ms = now_ms(), count = 0;
+#endif
+    rx_frame_t item;
+    while (true) {
+        uint32_t now = now_ms();
+        if (now - beacon_ms >= (wlink_link_up() ? 1000u : 250u) + jitter) {
+            transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0);
+            beacon_ms = now;
+            jitter = esp_random() % 60;
+        }
+#if CONFIG_WLINK_DEBUG_LINK_TEST && CONFIG_BRIDGE_ROLE_WIRELESS_SLAVE
+        if (wlink_link_up() && now - test_ms >= 1000u) {
+            char line[40];
+            int n = snprintf(line, sizeof(line), "connected %" PRIu32 "\r\n", ++count);
+            ESP_LOGI(TAG, "connected %" PRIu32, count);
+            if (n > 0 && (size_t)n < sizeof(line))
+                wlink_send_serial(WLINK_CHANNEL_SERIAL, 0, line, n);
+            test_ms = now;
+        }
+#endif
+        if (now - stats_ms >= 5000u) {
+            report();
+            stats_ms = now;
+        }
+        if (xQueueReceive(rx_queue, &item, pdMS_TO_TICKS(50))) dispatch(&item);
+    }
+}
+
+esp_err_t wlink_register_rx(wlink_channel_t ch, wlink_rx_cb_t cb)
+{
+    if ((unsigned)ch >= WLINK_CHANNEL_COUNT || !cb) return ESP_ERR_INVALID_ARG;
+    handlers[ch] = cb;
+    return ESP_OK;
+}
+
+esp_err_t wlink_init(wlink_role_t identity)
+{
+    if (identity != WLINK_ROLE_HOST && identity != WLINK_ROLE_SLAVE) return ESP_ERR_INVALID_ARG;
+    if (role) return ESP_ERR_INVALID_STATE;
+    role = identity;
+    rx_queue = xQueueCreate(16, sizeof(rx_frame_t));
+    uart_queue = xQueueCreate(12, sizeof(serial_frame_t));
+    serial_tx = xQueueCreate(12, sizeof(serial_frame_t));
+    tx_lock = xSemaphoreCreateMutex();
+    tx_idle = xSemaphoreCreateBinary();
+    if (!rx_queue || !uart_queue || !serial_tx || !tx_lock || !tx_idle) return ESP_ERR_NO_MEM;
+    xSemaphoreGive(tx_idle);
     esp_err_t err = nvs_flash_init();
-    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        err = nvs_flash_init();
-    }
-    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
-        ESP_LOGE(TAG, "nvs_flash_init: %s", esp_err_to_name(err));
-        return err;
-    }
-
+    if (err != ESP_OK) return err;
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t wifi_cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&wifi_cfg));
+    if (!esp_netif_create_default_wifi_sta()) return ESP_FAIL;
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_ERROR_CHECK(esp_wifi_set_channel(CONFIG_WLINK_CHANNEL, WIFI_SECOND_CHAN_NONE));
-
+    ESP_ERROR_CHECK(esp_wifi_get_mac(WIFI_IF_STA, own));
+    do { esp_fill_random(&session.local, sizeof(session.local)); } while (!session.local);
     ESP_ERROR_CHECK(esp_now_init());
-    ESP_ERROR_CHECK(esp_now_register_recv_cb(wlink_recv_cb));
-
-    /* Broadcast peer is required to beacon before the peer is known. */
-    ESP_ERROR_CHECK(wlink_add_peer(s_broadcast_mac));
-
-    uint8_t own_mac[ESP_NOW_ETH_ALEN] = {0};
-    esp_read_mac(own_mac, ESP_MAC_WIFI_STA);
-
-    const esp_timer_create_args_t beacon_args = {
-        .callback = wlink_beacon_cb,
-        .name = "wlink_beacon",
-    };
-    ESP_ERROR_CHECK(esp_timer_create(&beacon_args, &s_beacon_timer));
-    ESP_ERROR_CHECK(esp_timer_start_periodic(s_beacon_timer, WLINK_BEACON_INTERVAL_MS * 1000));
-
-    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d",
-             role == WLINK_ROLE_HOST ? "HOST" : "SLAVE", MAC2STR(own_mac), CONFIG_WLINK_CHANNEL);
-
-#if CONFIG_WLINK_DEBUG_LINK_TEST
-    err = wlink_start_debug_task();
-    if (err != ESP_OK) {
-        return err;
-    }
+    ESP_ERROR_CHECK(add_peer(broadcast, false));
+    ESP_ERROR_CHECK(esp_now_register_send_cb(on_sent));
+    ESP_ERROR_CHECK(esp_now_register_recv_cb(on_receive));
+    if (xTaskCreate(uart_worker, "link_uart", 4096, NULL, 4, NULL) != pdPASS ||
+        xTaskCreate(serial_sender, "link_tx", 3584, NULL, 4, NULL) != pdPASS ||
+        xTaskCreate(link_worker, "wlink", 5120, NULL, 8, NULL) != pdPASS) return ESP_ERR_NO_MEM;
+    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d (v2)",
+             role == WLINK_ROLE_HOST ? "HOST" : "SLAVE", MAC2STR(own), CONFIG_WLINK_CHANNEL);
+    return ESP_OK;
+}
 #endif
-
-    return ESP_OK;
-}
-
-esp_err_t wlink_register_rx(wlink_channel_t channel, wlink_rx_cb_t cb)
-{
-    if ((unsigned)channel >= WLINK_CHANNEL_COUNT) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    s_rx_cb[channel] = cb;
-    return ESP_OK;
-}
-
-esp_err_t wlink_send(wlink_channel_t channel, uint8_t sub, uint8_t seq, const void *payload, size_t len)
-{
-    if (s_role == WLINK_ROLE_NONE || (unsigned)channel >= WLINK_CHANNEL_COUNT) {
-        return ESP_ERR_INVALID_ARG;
-    }
-    if (len > 0 && payload == NULL) {
-        return ESP_ERR_INVALID_ARG;
-    }
-
-    const wlink_msg_type_t type = (wlink_msg_type_t)WLINK_MSG_FROM_CHANNEL(channel);
-
-    const uint8_t *src = (const uint8_t *)payload;
-    size_t offset = 0;
-    esp_err_t result = ESP_OK;
-
-    xSemaphoreTake(s_tx_mutex, portMAX_DELAY);
-
-    do {
-        uint8_t frame[WLINK_HDR_LEN + WLINK_MAX_PAYLOAD];
-        size_t chunk = len - offset;
-        if (chunk > WLINK_MAX_PAYLOAD) {
-            chunk = WLINK_MAX_PAYLOAD;
-        }
-
-        frame[0] = (uint8_t)type;
-        frame[1] = (uint8_t)s_role;
-        frame[2] = seq;
-        frame[3] = sub;
-        if (chunk > 0) {
-            memcpy(frame + WLINK_HDR_LEN, src + offset, chunk);
-        }
-
-        /* Broadcast until the peer is discovered, unicast (with ESP-NOW ACK) afterwards. */
-        const uint8_t *dest = s_peer_ready ? s_peer_mac : s_broadcast_mac;
-        esp_err_t err = esp_now_send(dest, frame, WLINK_HDR_LEN + chunk);
-        if (err != ESP_OK) {
-            ESP_LOGD(TAG, "esp_now_send(%s) failed: %s", wlink_msg_type_str(type), esp_err_to_name(err));
-            if (result == ESP_OK) {
-                result = err;
-            }
-        }
-
-        offset += chunk;
-    } while (offset < len);
-
-    xSemaphoreGive(s_tx_mutex);
-
-    return result;
-}
-
-#if CONFIG_WLINK_DEBUG_LINK_TEST
-
-/*
- * Link self test.
- *
- * Diagnosing the bridge over ESP-NOW is awkward, because neither board's console shows
- * what the other one sees. With CONFIG_WLINK_DEBUG_LINK_TEST the slave therefore sends a
- * tiny "connected N" line once per second once it has discovered its peer. The line
- * travels on WLINK_CHANNEL_SERIAL, so it follows exactly the same path as the tunnelled UART
- * data and shows up on the serial port of the USB side: that makes it an end to end
- * check of the link, not just of the radio. The value of N counts the lines sent since
- * start-up and never resets.
- *
- * A dedicated task is used instead of an esp_timer callback, because wlink_send() takes
- * the transmit mutex and esp_timer callbacks must never block.
- */
-#define WLINK_DEBUG_PERIOD_MS 1000
-
-static void wlink_debug_task(void *arg)
-{
-    (void)arg;
-    int counter = 0;
-
-    while (1) {
-        vTaskDelay(pdMS_TO_TICKS(WLINK_DEBUG_PERIOD_MS));
-
-        if (!s_peer_ready) {
-            continue;   /* nothing to test as long as the peer has not been discovered */
-        }
-
-        char msg[32];
-        int len = snprintf(msg, sizeof(msg), "connected %d\r\n", ++counter);
-        if (len <= 0) {
-            continue;
-        }
-        if (len > (int)sizeof(msg) - 1) {
-            len = (int)sizeof(msg) - 1;
-        }
-
-        esp_err_t err = wlink_send(WLINK_CHANNEL_SERIAL, 0, 0, msg, (size_t)len);
-        if (err == ESP_OK) {
-            ESP_LOGI(TAG, "Link test: connected %d", counter);
-        } else {
-            ESP_LOGW(TAG, "Link test: cannot send the line: %s", esp_err_to_name(err));
-        }
-    }
-}
-
-static esp_err_t wlink_start_debug_task(void)
-{
-    if (s_role == WLINK_ROLE_HOST) {
-        /* The host side only relays what the slave sends, so there is nothing to start. */
-        ESP_LOGI(TAG, "Link test is enabled, but only the wireless slave sends it; "
-                 "the host side has nothing to send");
-        return ESP_OK;
-    }
-
-    if (xTaskCreate(wlink_debug_task, "wlink_debug", 3 * 1024, NULL, 3, NULL) != pdPASS) {
-        ESP_LOGE(TAG, "Cannot start the link test task");
-        return ESP_ERR_NO_MEM;
-    }
-
-    ESP_LOGI(TAG, "Link test: sending \"connected N\" once per second once the peer is known");
-    return ESP_OK;
-}
-
-#endif /* CONFIG_WLINK_DEBUG_LINK_TEST */
-
-bool wlink_peer_ready(void)
-{
-    return s_peer_ready;
-}
-
-bool wlink_link_up(void)
-{
-    const uint32_t last = s_peer_last_seen_ms;
-
-    if (!s_peer_ready || last == 0) {
-        return false;
-    }
-
-    /* Unsigned difference, so it stays correct when the millisecond counter wraps. */
-    return (wlink_now_ms() - last) < CONFIG_WLINK_PEER_TIMEOUT_MS;
-}
-
-uint8_t wlink_next_seq(void)
-{
-    return s_seq++;
-}
-
-static const char *wlink_msg_type_str(wlink_msg_type_t type)
-{
-    switch (type) {
-    case WLINK_MSG_BEACON:
-        return "BEACON";
-    case WLINK_MSG_SERIAL:
-        return "SERIAL";
-    case WLINK_MSG_SERIAL_CMD:
-        return "SERIAL_CMD";
-    case WLINK_MSG_SWD:
-        return "SWD";
-    default:
-        return "?";
-    }
-}

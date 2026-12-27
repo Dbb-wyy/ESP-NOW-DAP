@@ -57,9 +57,6 @@
 #define BRIDGE_SERCMD_LINE_CODING 0u   /*!< payload: uint32_t baud, little endian */
 #define BRIDGE_SERCMD_LINE_STATE  1u   /*!< payload: {dtr, rts} */
 
-/* How often the host relay re-checks the link while it waits for the peer. */
-#define BRIDGE_PEER_POLL_MS 100
-
 /*
  * A DAP command that keeps the target busy for longer than this is worth one
  * warning: it is the difference between "the link lost an answer" and "the
@@ -98,6 +95,7 @@ extern "C" {
 /* Every role file defines its entry point; bridge_start() calls the compiled one. */
 esp_err_t bridge_wired_init(void);
 esp_err_t bridge_host_init(void);
+size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint32_t usb_generation);
 esp_err_t bridge_slave_init(void);
 
 /*
@@ -110,7 +108,7 @@ void bridge_dap_track_session(const uint8_t *data, size_t len);
 
 #if BRIDGE_WIRELESS
 /* ESP-NOW receive callback for the serial channel (host forwards to USB, slave to UART). */
-void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, uint8_t seq,
+void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t ticket,
                            const uint8_t *payload, size_t len);
 
 /* Pulled by the status LED: a passive look at whether the link is up right now. */

@@ -7,8 +7,7 @@
 CONFIG_BRIDGE_ROLE_WIRELESS_SLAVE=y
 CONFIG_WLINK_CHANNEL=1
 
-# Both ends must use the same ESP-NOW rate; 24 Mbps is the measured best for the
-# SWD relay, see sdkconfig.defaults.wireless_host and docs/perf.md.
+# Start at 24 Mbps. V2 can change unicast rate independently in each direction.
 CONFIG_WLINK_TX_RATE_24M=y
 
 # No USB device is mounted on this side, so nothing resets the task watchdog on CPU1.

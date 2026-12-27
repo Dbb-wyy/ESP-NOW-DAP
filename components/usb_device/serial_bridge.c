@@ -17,7 +17,6 @@
 #include "freertos/ringbuf.h"
 #include "freertos/semphr.h"
 #include "sdkconfig.h"
-#include "eub_abort.h"
 #include "status_led.h"
 #include "usb_device_priv.h"
 #include "usb_phy.h"
@@ -171,7 +170,6 @@ void tud_cdc_line_coding_cb(const uint8_t itf, cdc_line_coding_t const *p_line_c
     }
     if (ops->serial_set_baudrate(p_line_coding->bit_rate) != ESP_OK) {
         ESP_LOGE(TAG, "Could not set the baudrate to %" PRIu32, p_line_coding->bit_rate);
-        eub_abort();
     }
 }
 
@@ -191,7 +189,6 @@ void tud_cdc_line_state_cb(const uint8_t itf, const bool dtr, const bool rts)
     }
     if (ops->serial_set_line_state(dtr, rts) != ESP_OK) {
         ESP_LOGE(TAG, "Cannot apply DTR = %d, RTS = %d", dtr, rts);
-        eub_abort();
     }
 }
 

@@ -37,10 +37,12 @@ esp_err_t debug_probe_init(void);
 void debug_probe_swd_init_direct(void);
 
 /**
- * Execute one CMSIS-DAP packet. Both buffers must hold DEBUG_PROBE_PACKET_SIZE
- * bytes. Returns the size of the response.
+ * Execute one CMSIS-DAP SWD packet. Pass the actual request length (including
+ * any USB padding) and the available response space. Returns the reply length
+ * or zero for an invalid or unsupported command or insufficient capacity.
  */
-size_t debug_probe_swd_execute(const uint8_t *request, uint8_t *response);
+size_t debug_probe_swd_execute(const uint8_t *request, size_t request_len,
+                               uint8_t *response, size_t capacity);
 
 
 /**

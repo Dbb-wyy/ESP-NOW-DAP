@@ -11,7 +11,7 @@
  *
  * Everything that talks to the host lives in this component: the tinyusb stack, the
  * descriptors (CDC serial + vendor bulk for the debug probe), the MS OS 2.0
- * descriptor and the CDC/vendor class glue. It knows nothing about the bridge roles.
+ * descriptor and the CDC/vendor class glue.
  *
  * The reverse direction (USB -> target) goes through the ops table below, which
  * components/bridge registers before usb_device_start() is called:
@@ -20,9 +20,10 @@
  *   host -> line coding     -> usb_device_ops_t::serial_set_baudrate()
  *   host -> DTR/RTS         -> usb_device_ops_t::serial_set_line_state()
  *   host -> vendor control  -> usb_device_ops_t::probe_handle_command()
- *   host -> vendor bulk OUT -> usb_device_ops_t::probe_process_data()
+ *   wireless vendor bulk    -> usb_device_ops_t::probe_exchange()
+ *   wired vendor bulk OUT   -> usb_device_ops_t::probe_process_data()
  *   vendor bulk IN          <- usb_device_ops_t::probe_get_data_to_send()
- *   vendor bulk IN, failure <- usb_device_vendor_abort_pending()
+ *   wireless vendor error   -> halt IN until the host clears the error
  *
  * Only USB-capable targets (ESP32-S2/S3) build this component. On the others
  * (C3/C6, wireless slave only) the component is present but contributes no
@@ -32,6 +33,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "sdkconfig.h"
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 
@@ -68,6 +70,15 @@ typedef struct usb_device_ops {
      * @brief Initialise the debug probe path once the host is attached.
      */
     esp_err_t (*probe_init)(void);
+
+    /**
+     * @brief Exchange one wireless DAP packet synchronously in the USB sender task.
+     *
+     * Return 1..64 bytes in response, or zero to fail the IN transfer. Check
+     * usb_device_vendor_current() before sending and while waiting for replies.
+     * Both buffers are valid only during this call.
+     */
+    size_t (*probe_exchange)(const uint8_t *request, size_t len, uint8_t *response, uint32_t generation);
 
     /**
      * @brief Handle a DAP packet received on the vendor bulk OUT endpoint.
@@ -132,19 +143,13 @@ esp_err_t usb_device_register_ops(const usb_device_ops_t *ops);
  */
 esp_err_t usb_device_start(void);
 
-/**
- * @brief Fail the vendor bulk IN transfer that is waiting for an answer.
- *
- * CMSIS-DAP has no response timeout: once the host starts a bulk IN read it only
- * completes when the device sends data. So when the probe backend decides that no
- * answer will come in time (the wireless relay gave up on a DAP packet), the IN
- * endpoint is stalled instead, which makes the host see a transfer error and lets
- * it retry. The stall is cleared again when the next OUT packet arrives.
- *
- * Safe to call when the probe backend already delivered data: the call is then a
- * no-op, because no answer is outstanding.
- */
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+/** True while this wireless request still belongs to the current USB connection. */
+bool usb_device_vendor_current(uint32_t generation);
+#else
+/** Fail the current wired bulk IN while waiting for the probe backend. */
 void usb_device_vendor_abort_pending(void);
+#endif
 
 /**
  * @brief Feed bytes coming from the target into the USB CDC IN endpoint.

@@ -52,6 +52,9 @@ static void swd_handle_esp32_tdi_bootstrapping(bool rebooting)
 // Process data received from transport (USB/UART/etc)
 static esp_err_t swd_process_data(const uint8_t *data, size_t len)
 {
+    if (!data || !len || len > DAP_PACKET_SIZE || !s_swd_rcvbuf) {
+        return ESP_ERR_INVALID_ARG;
+    }
     BaseType_t res = xRingbufferSend(s_swd_rcvbuf, data, len, pdMS_TO_TICKS(1000));
     if (res != pdTRUE) {
         ESP_LOGE(TAG, "Cannot write to SWD receive buffer (free %zu of %d)!",
@@ -110,17 +113,12 @@ void debug_probe_swd_init_direct(void)
     DAP_Setup();
 }
 
-size_t debug_probe_swd_execute(const uint8_t *request, uint8_t *response)
-{
-    return DAP_ProcessCommand(request, response) & 0xffffu;
-}
-
 static void swd_task(void *pvParameters)
 {
     size_t total_bytes = 0;
     uint8_t response[DAP_PACKET_SIZE];
 
-    s_swd_task_handle = xTaskGetCurrentTaskHandle();
+    debug_probe_swd_init_direct();
 
     while (1) {
         uint8_t *request = xRingbufferReceive(s_swd_rcvbuf, &total_bytes, portMAX_DELAY);
@@ -128,7 +126,7 @@ static void swd_task(void *pvParameters)
         ESP_LOG_BUFFER_HEXDUMP("req", request, total_bytes, ESP_LOG_DEBUG);
 
         int64_t started_us = esp_timer_get_time();
-        uint32_t resp_len = debug_probe_swd_execute(request, response);
+        uint32_t resp_len = debug_probe_swd_execute(request, total_bytes, response, sizeof(response));
         int64_t busy_ms = (esp_timer_get_time() - started_us) / 1000;
 
         if (busy_ms >= 100) {
@@ -139,9 +137,8 @@ static void swd_task(void *pvParameters)
         }
 
         if (resp_len == 0) {
-            /* Every CMSIS-DAP command but a delay answers; a silent one would leave the
-               relay waiting for an answer that never comes. */
-            ESP_LOGW(TAG, "DAP command 0x%02x produced no response", request[0]);
+            response[0] = ID_DAP_Invalid;
+            resp_len = 1;
         }
 
         ESP_LOG_BUFFER_HEXDUMP("res", response, resp_len, ESP_LOG_DEBUG);
@@ -156,16 +153,18 @@ static void swd_task(void *pvParameters)
 
 static esp_err_t swd_init(void)
 {
+    // USB mount calls are serialized and recur after re-enumeration.
+    if (s_swd_task_handle) {
+        return ESP_OK;
+    }
     ESP_LOGI(TAG, "Initializing SWD debug probe");
 
     s_swd_rcvbuf = xRingbufferCreate(SWD_RCVBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
     s_swd_sndbuf = xRingbufferCreate(SWD_SNDBUF_SIZE, RINGBUF_TYPE_NOSPLIT);
     if (!s_swd_rcvbuf || !s_swd_sndbuf) {
         ESP_LOGE(TAG, "Cannot allocate SWD buffers!");
-        return ESP_FAIL;
+        goto fail;
     }
-
-    debug_probe_swd_init_direct();
 
     BaseType_t res = xTaskCreatePinnedToCore(swd_task,
                      "swd_task",
@@ -176,9 +175,21 @@ static esp_err_t swd_init(void)
                      esp_cpu_get_core_id());
     if (res != pdPASS) {
         ESP_LOGE(TAG, "Cannot create SWD task!");
-        return ESP_ERR_NO_MEM;
+        goto fail;
     }
     return ESP_OK;
+
+fail:
+    if (s_swd_rcvbuf) {
+        vRingbufferDelete(s_swd_rcvbuf);
+        s_swd_rcvbuf = NULL;
+    }
+    if (s_swd_sndbuf) {
+        vRingbufferDelete(s_swd_sndbuf);
+        s_swd_sndbuf = NULL;
+    }
+    s_swd_task_handle = NULL;
+    return ESP_ERR_NO_MEM;
 }
 
 #endif /* CONFIG_DEBUG_PROBE_IFACE_SWD */

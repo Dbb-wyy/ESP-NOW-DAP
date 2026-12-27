@@ -10,7 +10,7 @@
 
 /* Each log is owned by one worker. Capture a bounded window and print once idle. */
 typedef struct {
-    uint8_t seq;
+    uint32_t seq;
     uint8_t command;
     int64_t first_us;
     int64_t second_us;
@@ -39,7 +39,7 @@ static inline void bridge_swd_profile_report(bridge_swd_profile_t *profile, cons
     profile->reported = true;
     for (size_t i = 0; i < profile->count; ++i) {
         const bridge_swd_sample_t *s = &profile->samples[i];
-        ESP_LOGI("swd_profile", "%s seq=%u cmd=%u us=%" PRId64 ",%" PRId64 ",%" PRId64,
+        ESP_LOGI("swd_profile", "%s seq=%" PRIu32 " cmd=%u us=%" PRId64 ",%" PRId64 ",%" PRId64,
                  role, s->seq, s->command, s->first_us, s->second_us, s->third_us);
     }
 }

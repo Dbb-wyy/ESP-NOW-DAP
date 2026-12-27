@@ -3,6 +3,7 @@
  *
  * SPDX-License-Identifier: Apache-2.0
  */
+#include <string.h>
 #include "sdkconfig.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -19,14 +20,19 @@
 #include "usb_device_priv.h"
 
 static const char *TAG = "eub_vendor";
-#define USB_BUSY_TOUT_US    100000 /* 100ms */
 /* One level below the probe worker task (priority 5). */
 #define EUB_VENDORD_TASK_PRI 4
+
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+#include "eub_dap_host.inc"
+#define EUB_VENDORD_STACK_SIZE (6 * 1024)
+#else
+#define EUB_VENDORD_STACK_SIZE (4 * 1024)
+#define USB_BUSY_TOUT_US    100000 /* 100ms */
 
 typedef struct {
     uint8_t ep_in;
     uint8_t ep_out;
-    TaskHandle_t usb_tx_task_handle;
     uint8_t epout_buf[EUB_VENDORD_EPSIZE];  /* Endpoint Transfer buffer */
 } eub_vendord_interface_t;
 
@@ -102,6 +108,8 @@ static void eub_vendord_reset(uint8_t rhport)
     /* do not reset the FreeRTOS handlers */
 }
 
+#endif
+
 static uint16_t eub_vendord_open(uint8_t rhport, tusb_desc_interface_t const *desc_intf, uint16_t max_len)
 {
     ESP_LOGD(TAG, "%s", __func__);
@@ -112,6 +120,9 @@ static uint16_t eub_vendord_open(uint8_t rhport, tusb_desc_interface_t const *de
               EUB_VENDORD_IFACE_STR_IDX == desc_intf->iInterface, 0);
 
     uint8_t const *p_desc = tu_desc_next(desc_intf);
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    TU_VERIFY(usb_dap_open(rhport, p_desc, desc_intf->bNumEndpoints), 0);
+#else
     eub_vendord_interface_t *p_vendor = &s_eub_vendord_itf;
 
     // Open endpoint pair with usbd helper
@@ -119,13 +130,12 @@ static uint16_t eub_vendord_open(uint8_t rhport, tusb_desc_interface_t const *de
 
     ESP_LOGI(TAG, "EP_OUT:0x%x EP_IN:0x%x", p_vendor->ep_out, p_vendor->ep_in);
 
-    p_desc += desc_intf->bNumEndpoints * sizeof(tusb_desc_endpoint_t);
-
     // Prepare for incoming data
     if (p_vendor->ep_out) {
         usbd_edpt_xfer(rhport, p_vendor->ep_out, p_vendor->epout_buf, sizeof(p_vendor->epout_buf));
     }
-
+#endif
+    p_desc += desc_intf->bNumEndpoints * sizeof(tusb_desc_endpoint_t);
     return (uint16_t)((uintptr_t)p_desc - (uintptr_t)desc_intf);
 }
 
@@ -193,6 +203,16 @@ bool tud_vendor_control_xfer_cb(const uint8_t rhport, const uint8_t stage, tusb_
     }
 
     switch (request->bmRequestType_bit.type) {
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    case TUSB_REQ_TYPE_STANDARD:
+        if (request->bmRequestType_bit.recipient == TUSB_REQ_RCPT_ENDPOINT &&
+            request->wValue == TUSB_REQ_FEATURE_EDPT_HALT &&
+            (request->bRequest == TUSB_REQ_CLEAR_FEATURE || request->bRequest == TUSB_REQ_SET_FEATURE)) {
+            usb_dap_halt_changed(request->wIndex, request->bRequest == TUSB_REQ_SET_FEATURE);
+            return true;
+        }
+        return false;
+#endif
     case TUSB_REQ_TYPE_VENDOR:
         ESP_LOGI(TAG, "bRequest: (%d) wValue: (%d) wIndex: (%d)",
                  request->bRequest, request->wValue, request->wIndex);
@@ -230,6 +250,7 @@ bool tud_vendor_control_xfer_cb(const uint8_t rhport, const uint8_t stage, tusb_
     }
 }
 
+#if !CONFIG_BRIDGE_ROLE_WIRELESS_HOST
 static bool eub_endpt_transfer(uint8_t rhport, uint8_t ep_addr, uint8_t *buf, uint16_t total_bytes)
 {
     uint64_t end = esp_timer_get_time() + USB_BUSY_TOUT_US;
@@ -327,6 +348,8 @@ static void usb_send_task(void *pvParameters)
     vTaskDelete(NULL);
 }
 
+#endif
+
 void eub_vendord_start(void)
 {
     ESP_LOGD(TAG, "%s", __func__);
@@ -336,10 +359,10 @@ void eub_vendord_start(void)
     if (!init) {
         if (xTaskCreate(usb_send_task,
                         "usb_send_task",
-                        4 * 1024,
+                        EUB_VENDORD_STACK_SIZE,
                         NULL,
                         EUB_VENDORD_TASK_PRI,
-                        &s_eub_vendord_itf.usb_tx_task_handle) != pdPASS) {
+                        NULL) != pdPASS) {
             ESP_LOGE(TAG, "Cannot create USB send task!");
             eub_abort();
         }

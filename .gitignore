@@ -35,3 +35,6 @@ __pycache__/
 
 # Local test fixtures and target images: not shared.
 /test/
+
+# Local radio pairing material
+/.local/

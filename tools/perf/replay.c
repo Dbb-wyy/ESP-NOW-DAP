@@ -1,244 +1,250 @@
-/* Deterministic event replay for replay.py. No device I/O or RF timing model. */
+// SPDX-License-Identifier: Apache-2.0
+/* Run both production bridge roles against a synchronous lossy test radio.
+ * Only the RTOS, time, hardware and USB connection are simulated. */
 #include <assert.h>
-#include <inttypes.h>
 #include <setjmp.h>
-#include <stdatomic.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-
-typedef int esp_err_t, TickType_t, SemaphoreHandle_t, StaticSemaphore_t, QueueHandle_t;
-typedef int TaskHandle_t, RingbufHandle_t, esp_timer_handle_t, portMUX_TYPE, xfer_result_t;
-#define CONFIG_BRIDGE_ROLE_WIRELESS_HOST 1
-#define CONFIG_WLINK_PEER_TIMEOUT_MS 3000
-#define BRIDGE_SWD_PROFILE 0
-#define ESP_OK 0
-#define ESP_ERR_INVALID_ARG -1
-#define ESP_ERR_INVALID_STATE -2
-#define ESP_NOW_ETH_ALEN 6
-#define ESP_LOGD(...) ((void)0)
-#define ESP_LOGI(...) ((void)0)
-#define ESP_LOGW(...) ((void)0)
-#define ESP_LOGE(...) ((void)0)
-#define portMAX_DELAY 0xffffffffu
-#define portMUX_INITIALIZER_UNLOCKED 0
-#define portENTER_CRITICAL(m) assert((*(m))++ == 0)
-#define portEXIT_CRITICAL(m) assert(--(*(m)) == 0)
-#define pdTRUE 1
-#define pdMS_TO_TICKS(n) ((n) / 10)
-#define xSemaphoreCreateMutexStatic(storage) 2
-#define xSemaphoreTake(lock, wait) ((void)0)
-#define xSemaphoreGive(lock) ((void)0)
-#define vTaskDelay(ticks) abort()
-#define vTaskDelete(task) abort()
-#define eub_abort() abort()
-#define TUSB_DIR_IN 1
-#define TUSB_DIR_OUT 0
-#define tu_edpt_dir(ep) ((ep) >> 7)
-#define TU_VERIFY(cond, result) do { if (!(cond)) return result; } while (0)
 #include "bridge_priv.h"
+#include "debug_probe.h"
 #include "wireless_link_priv.h"
-#include "eub_vendord.h"
+#include "dap_transaction.h"
 
-static unsigned issues;
-static void check(bool ok, const char *label) {
-    printf("%s  %s\n", ok ? "PASS " : "ISSUE", label);
-    issues += !ok;
+static void protocol(void)
+{
+    const uint8_t host[6] = {2}, slave[6] = {4}, other[6] = {6};
+    const uint8_t all[6] = {255,255,255,255,255,255};
+    uint8_t frame[WL_MTU + 1] = {0};
+    wl_header_t h = {WL_DAP, WL_HOST, 0, 1, 0x102, 0x304, 0x12345678}, got;
+    wl_encode(frame, &h);
+    const uint8_t wire[] = {0xd2,0,2,5,1,0,1,0, 2,1,0,0,0,0,0,0,
+                           4,3,0,0,0,0,0,0, 0x78,0x56,0x34,0x12};
+    assert(sizeof(wire) == WL_HEADER && !memcmp(frame, wire, sizeof(wire)));
+    for (unsigned n = 0; n <= sizeof(frame); n++)
+        assert(wl_decode(&got, frame, n, WL_SLAVE) == (n == WL_HEADER+1));
+    assert(!wl_decode(&got, frame, WL_HEADER+1, WL_HOST));
+    for (unsigned i = 0; i < 6; i++) {
+        frame[i] ^= 0x80;
+        assert(!wl_decode(&got, frame, WL_HEADER+1, WL_SLAVE));
+        frame[i] ^= 0x80;
+    }
+    assert(!wl_route(&h, host, all, slave, NULL, 9));
+    assert(!wl_route(&h, host, slave, slave, NULL, 9));
+    assert(!wl_route(&h, other, slave, slave, host, 9));
+    assert(!wl_route(&h, host, all, slave, host, 9));
+    assert(wl_route(&h, host, slave, slave, host, 9));
+    wl_header_t hello = {WL_HELLO, WL_HOST, 0, 0, h.sender, 0, 9};
+    assert(wl_valid(&hello) && wl_route(&hello, host, all, slave, NULL, 9));
+    assert(!wl_route(&hello, host, all, slave, NULL, 10));
+    wl_session_t s = {h.receiver, 0, h.sender, 42};
+    assert(!wl_data_matches(&s, &h) && !wl_accept_pong(&s, &hello));
+    wl_header_t pong = {WL_PONG, WL_HOST, 0, 0, h.sender, h.receiver, 41};
+    assert(!wl_accept_pong(&s, &pong));
+    pong.id++;
+    assert(wl_accept_pong(&s, &pong) && !wl_accept_pong(&s, &pong));
+    assert(wl_data_matches(&s, &h));
+    assert(!wl_live(0, 200, 200, 3000) && wl_live(1, 200, 200, 3000));
+    assert(!wl_live(1, 3200, 200, 3000) && wl_live(1, 2, UINT32_MAX-1, 5));
+    s.challenge = ++pong.id;
+    s.candidate = ++pong.sender;
+    assert(wl_accept_pong(&s, &pong) && !wl_data_matches(&s, &h));
+    h.sender++;
+    s.local++;
+    assert(!wl_data_matches(&s, &h));
+    for (unsigned n = 0; n <= WL_PAYLOAD + 1; n++) {
+        h.size = n;
+        h.type = WL_DAP;
+        assert(wl_valid(&h) == (n && n <= 64));
+        h.type = WL_SERIAL;
+        assert(wl_valid(&h) == (n && n <= WL_PAYLOAD));
+        h.type = WL_CONTROL;
+        assert(wl_valid(&h) == (n == 4));
+        h.sub = 1;
+        assert(wl_valid(&h) == (n == 2));
+        h.sub = 0;
+    }
+    wl_rate_t r = {.index = 3};
+    unsigned expected[] = {24,12,12,6,6,1,1,1};
+    for (unsigned i = 0; i < 8; i++) assert(wl_rate_update(&r, false) == expected[i]);
+    for (unsigned i = 1; i < 128; i++) assert(wl_rate_update(&r, true) == 1);
+    assert(wl_rate_update(&r, true) == 6);
+    dap_rtt_t timing = {0};
+    assert(dap_wait_us(&timing, 0, 250000) == 30000);
+    dap_sample(&timing, 1000);
+    assert(dap_wait_us(&timing, 0, 250000) == 15000);
+    assert(dap_wait_us(&timing, 5, 250000) == 250000);
+    dap_cache_t c = {0};
+    assert(dap_accept(&c, 1, 1, UINT32_MAX, wire, 1) == DAP_RUN);
+    assert(dap_accept(&c, 1, 1, UINT32_MAX, wire, 1) == DAP_REJECT);
+    assert(dap_accept(&c, 1, 1, 0, wire, 1) == DAP_REJECT);
+    assert(dap_accept(&c, 1, 1, 1, wire, 1) == DAP_REJECT);
+    assert(dap_accept(&c, 2, 2, 1, wire, 1) == DAP_RUN);
+    uint8_t read[] = {5,0,1,2}, answer[] = {5,1,1,0,0,0,0};
+    assert(dap_reply_valid(read, sizeof(read), answer, 7));
+    assert(!dap_reply_valid(read, sizeof(read), answer, 3));
+    answer[1] = 0; answer[2] = 2;
+    assert(dap_reply_valid(read, sizeof(read), answer, 3));
+    puts("PASS framing, source, pairing, liveness, reboot, rate, RTO and response bounds");
 }
+
 static int64_t now;
-static int64_t esp_timer_get_time(void) { return now; }
-void status_led_notify_activity(status_led_activity_t act) {}
-void bridge_dap_track_session(const uint8_t *data, size_t len) {}
-
-/* All radio submissions succeed. Record destination and first response byte. */
-typedef struct { const uint8_t *src_addr; } esp_now_recv_info_t;
-static unsigned sends;
-static uint8_t destination[6], answer;
-static int wlink_add_peer(const uint8_t *mac) { return ESP_OK; }
-static void wlink_set_tx_rate(const uint8_t *mac) {}
-static int esp_now_send(const uint8_t *mac, const uint8_t *frame, size_t size) {
-    assert(size > WLINK_HDR_LEN);
-    memcpy(destination, mac, sizeof(destination));
-    answer = frame[WLINK_HDR_LEN];
-    sends++;
-    return ESP_OK;
-}
-#include "link.inc"
-
-/* One queue slot suffices here. Yield control whenever a worker would block. */
+static unsigned session, usb = 1, registrations;
+static wlink_rx_cb_t callbacks[2];
+static void (*worker)(void *);
 static jmp_buf idle;
-static uint8_t slot[BRIDGE_SWD_PKT_SIZE + 2];
-static bool occupied;
-static unsigned executions;
-static int xQueueSend(int q, const void *item, unsigned ticks) {
-    if (occupied) return 0;
-    memcpy(slot, item, sizeof(slot));
-    occupied = true;
-    return pdTRUE;
+static bool in_slave;
+static unsigned executions, sends, lost_req, lost_resp, copies, resets;
+static bool wrong, reboot, cancelled, wait_reply;
+static wlink_ticket_t current;
+static uint8_t write_cmd[] = {5, 0, 1, 0, 1, 2, 3, 4}, out[64];
+static struct queue { size_t size; unsigned capacity, count; uint8_t data[8][96]; } q[2];
+static unsigned queues;
+
+int64_t esp_timer_get_time(void) { return now; }
+void vTaskDelay(TickType_t n) { now += 10000LL*n; }
+QueueHandle_t xQueueCreate(unsigned count, size_t size)
+{
+    assert(queues < 2 && count <= 8 && size <= 96);
+    q[queues].size = size;
+    q[queues].capacity = count;
+    return &q[queues++];
 }
-static int xQueueReceive(int q, void *item, unsigned ticks) {
-    if (!occupied) longjmp(idle, 1);
-    memcpy(item, slot, sizeof(slot));
-    occupied = false;
-    return pdTRUE;
-}
-static size_t debug_probe_swd_execute(const uint8_t *request, uint8_t *response) {
-    executions++;
-    response[0] = request[0];
+int xQueueSend(QueueHandle_t queue, const void *data, TickType_t wait)
+{
+    assert(!wait);
+    if (queue->count == queue->capacity) return 0;
+    memcpy(queue->data[queue->count++], data, queue->size);
     return 1;
 }
-#include "slave.inc"
-_Static_assert(sizeof(slot) == sizeof(bridge_swd_req_t), "update test queue slot");
-static void run_slave(uint8_t seq, uint8_t cmd) {
-    uint8_t request[] = {cmd, 1};
-    bridge_slave_swd_rx(WLINK_CHANNEL_SWD, 0, seq, request, sizeof(request));
-    if (!setjmp(idle)) bridge_slave_swd_task(NULL);
+int xQueueReceive(QueueHandle_t queue, void *data, TickType_t ticks)
+{
+    if (queue->count) {
+        memcpy(data, queue->data[0], queue->size);
+        --queue->count;
+        if (queue->count) memmove(queue->data, queue->data+1, sizeof(queue->data[0])*queue->count);
+        return 1;
+    }
+    if (in_slave) longjmp(idle, 1);
+    vTaskDelay(ticks);
+    return 0;
+}
+int xTaskCreatePinnedToCore(void (*fn)(void *), const char *name, int size,
+                           void *param, int priority, void *handle, int core)
+{
+    worker = fn;
+    return pdPASS;
+}
+static void drain(void)
+{
+    in_slave = true;
+    if (!setjmp(idle)) worker(NULL);
+    in_slave = false;
+}
+esp_err_t wlink_register_rx(wlink_channel_t c, wlink_rx_cb_t cb)
+{
+    if (c == WLINK_CHANNEL_SWD) {
+        assert(registrations < 2);
+        callbacks[registrations++] = cb;
+    }
+    return ESP_OK;
+}
+bool wlink_peer_ready(void) { return session != 0; }
+uint32_t wlink_generation(void) { return session; }
+bool usb_device_vendor_current(uint32_t g) { return g == usb; }
+void wlink_report_transaction(bool ok, unsigned attempts, int64_t time) {}
+void bridge_dap_track_session(const uint8_t *data, size_t n) {}
+void bridge_on_link_serial(wlink_channel_t c, uint8_t s, wlink_ticket_t t, const uint8_t *p, size_t n) {}
+void status_led_set_link_ops(const status_led_link_ops_t *ops) {}
+void status_led_notify_activity(status_led_activity_t act) {}
+const status_led_link_ops_t k_bridge_led_link_ops = {0};
+void debug_probe_swd_init_direct(void) {}
+esp_err_t wlink_init(wlink_role_t role) { return ESP_OK; }
+esp_err_t bridge_local_target_start(void) { return ESP_OK; }
+esp_err_t target_uart_set_baudrate(uint32_t baud) { return ESP_OK; }
+esp_err_t bridge_apply_line_state(bool dtr, bool rts) { return ESP_OK; }
+size_t debug_probe_swd_execute(const uint8_t *req, size_t n, uint8_t *p, size_t cap)
+{
+    assert(in_slave && n && cap >= 3);
+    p[0] = req[0];
+    if (req[0] == 3) { resets++; p[1] = 0; return 2; }
+    executions++;
+    if (req[0] == 0) { p[1] = 1; p[2] = 1; return 3; }
+    assert(n == sizeof(write_cmd) && !memcmp(write_cmd, req, n));
+    p[1] = wait_reply ? 0 : 1;
+    p[2] = wait_reply ? 2 : 1;
+    return 3;
 }
 
-/* Step the USB IN worker once, with an optional answer from the host RX path. */
-static uint8_t reply[BRIDGE_SWD_PKT_SIZE];
-static size_t ready;
-static unsigned pushes, stalls, transfers, rearms;
-static int last_in;
-static bool stepped;
-static int xRingbufferSend(int ring, const void *data, size_t len, unsigned ticks) {
-    if (ready) return 0;
-    assert(len <= sizeof(reply));
-    memcpy(reply, data, len);
-    ready = len;
-    pushes++;
-    return pdTRUE;
+esp_err_t wlink_send_dap(wlink_ticket_t t, const uint8_t *data, size_t n)
+{
+    now += 500;
+    if (t.generation != session) return ESP_ERR_INVALID_STATE;
+    if (in_slave) {
+        if (reboot) { session++; reboot = false; return ESP_OK; }
+        if (cancelled) { usb++; cancelled = false; }
+        if (lost_resp) { lost_resp--; return ESP_OK; }
+        if (wrong) {
+            wlink_ticket_t stale = t;
+            stale.id++;
+            callbacks[0](WLINK_CHANNEL_SWD, 0, stale, data, n);
+            uint8_t wrong_op[] = {2,1};
+            callbacks[0](WLINK_CHANNEL_SWD, 0, t, wrong_op, sizeof(wrong_op));
+            return ESP_OK;
+        }
+        callbacks[0](WLINK_CHANNEL_SWD, 0, t, data, n);
+        return ESP_OK;
+    }
+    sends++;
+    current = t;
+    if (lost_req) { lost_req--; return ESP_OK; }
+    for (unsigned i = 0; i <= copies; i++) callbacks[1](WLINK_CHANNEL_SWD, 0, t, data, n);
+    drain();
+    return ESP_OK;
 }
-#include "host.inc"
-static uint8_t *get_reply(size_t *len, TickType_t ticks) {
-    if (stepped) longjmp(idle, 1);
-    stepped = true;
-    *len = ready;
-    ready = 0;
-    return *len ? reply : NULL;
-}
-static void release_reply(uint8_t *data) {}
-static esp_err_t accept_out(const uint8_t *data, size_t len) { return ESP_OK; }
-static const usb_device_ops_t *usb_device_get_ops(void) {
-    static const usb_device_ops_t ops = {.probe_get_data_to_send = get_reply,
-        .probe_process_data = accept_out, .probe_free_sent_data = release_reply};
-    return &ops;
-}
-static void usbd_edpt_stall(int port, int ep) { stalls++; }
-static void usbd_edpt_clear_stall(int port, int ep) {}
-static bool eub_endpt_transfer(int port, int ep, uint8_t *data, uint16_t len) {
-    if (ep == 3) rearms++;
-    else { transfers++; last_in = ep; }
-    return true;
-}
-#include "usb.inc"
-static void mount_usb(void) {
-    eub_vendord_reset(0);
-    s_eub_vendord_itf.ep_out = 3;
-    s_eub_vendord_itf.ep_in = 0x83;
-    stalls = transfers = pushes = rearms = 0;
-    ready = 0;
-}
-static void out(void) {
-    assert(eub_vendord_xfer_cb(0, 3, 0, 2));
-}
-/* The relay starts a single wireless exchange after dequeuing an OUT. */
-static void start_exchange(uint8_t seq) {
-    s_host_swd_tx_seq = seq;
-    s_host_swd_awaiting_response = true;
-}
-static void receive(uint8_t seq) {
-    uint8_t response[] = {5, 1, 1};
-    bridge_host_swd_rx(WLINK_CHANNEL_SWD, 0, seq, response, sizeof(response));
-}
-static void poll_in(void) {
-    stepped = false;
-    if (!setjmp(idle)) usb_send_task(NULL);
-}
-
-int main(void) {
-    const uint8_t a[6] = {2, 0, 0, 0, 0, 1}, b[6] = {2, 0, 0, 0, 0, 2};
-    const uint8_t beacon[] = {WLINK_MSG_BEACON, WLINK_ROLE_HOST, 0, 0};
-    const uint8_t request[] = {WLINK_MSG_SWD, WLINK_ROLE_HOST, 7, 0, 0, 0xff};
-    s_role = WLINK_ROLE_HOST;
-    wlink_send(WLINK_CHANNEL_SWD, 0, 7, request + 4, 2);
-    check(!sends || memcmp(destination, s_broadcast_mac, 6), "unpaired DAP stays off broadcast");
-    s_role = WLINK_ROLE_SLAVE;
-    wlink_register_rx(WLINK_CHANNEL_SWD, bridge_slave_swd_rx);
-    now = 100000;
-    wlink_recv_cb(&(esp_now_recv_info_t){a}, beacon, sizeof(beacon));
-    assert(wlink_peer_ready() && !memcmp(s_peer_mac, a, 6));
-    check(wlink_link_up(), "fresh beacon at even millisecond reports link up");
-    now += 1000;
-    assert(wlink_link_up());
-    wlink_recv_cb(&(esp_now_recv_info_t){b}, request, sizeof(request));
-    check(!occupied, "paired slave ignores another host's DAP request");
-    if (!setjmp(idle)) bridge_slave_swd_task(NULL);
-
-    run_slave(0, 2);
-    unsigned prev_exec = executions, prev_send = sends;
-    run_slave(0, 2);
-    check(executions == prev_exec && sends == prev_send + 1, "immediate retry uses cached reply");
-    run_slave(1, 0);
-    prev_exec = executions;
-    run_slave(0, 2);
-    check(executions == prev_exec, "delayed retry after newer command does not run twice");
-    /* Isolate the next scenario from any rejected or re-executed old request. */
-    run_slave(255, 0);
-    run_slave(0, 2);
-    prev_send = sends;
-    run_slave(0, 0);
-    check(sends == prev_send || answer == 0, "restarted host gets no stale Connect reply to Info");
-    prev_exec = executions;
-    for (unsigned i = 1; i <= 256; i++) run_slave((uint8_t)i, 0);
-    check(executions == prev_exec + 256, "ordinary in-order sequence wrap");
-
-    eub_vendord_init();
-    s_host_probe_started = true;
-    mount_usb();
-    out();
-    start_exchange(3);
-    receive(2);
-    check(!pushes, "host rejects wrong sequence");
-    receive(3);
-    poll_in();
-    receive(3);
-    check(pushes == 1 && transfers == 1 && last_in == 0x83, "one submission for duplicate replies");
-    out();
-    usb_device_vendor_abort_pending();
-    poll_in();
-    check(stalls == 1, "isolated timeout stalls IN");
-
-    mount_usb();
-    out(); out();
-    start_exchange(4);
-    receive(4);
-    poll_in();
-    usb_device_vendor_abort_pending();
-    now += EUB_VENDORD_IN_TIMEOUT_US + 1;
-    poll_in();
-    check(stalls == 1, "A succeeds, B times out, USB sees B failure");
-
-    mount_usb();
-    out(); out();
-    usb_device_vendor_abort_pending();
-    start_exchange(6);
-    receive(6);
-    poll_in();
-    check(!transfers && stalls == 1, "A times out, B reply cannot pass A failure");
-
-    mount_usb();
-    out();
-    start_exchange(7);
-    eub_vendord_reset(0);
-    receive(7);
-    poll_in();
-    check(!transfers, "late answer after USB reset is discarded");
-    if (transfers) printf("       transfer submitted to mock endpoint 0x%02x\n", last_in);
-
-    mount_usb();
-    eub_vendord_xfer_cb(0, 3, 0, 0);
-    check(rearms == 1, "empty OUT does not stop subsequent OUT transfers");
-    printf("%u scenarios need attention (simulated dependencies)\n", issues);
-    return issues ? 1 : 0;
+static size_t exchange(void) { return bridge_probe_exchange(write_cmd, sizeof(write_cmd), out, usb); }
+int main(void)
+{
+    protocol();
+    assert(!bridge_host_init() && !bridge_slave_init() && worker && registrations == 2);
+    assert(!exchange() && !sends && !executions);
+    session = 1;
+    lost_req = lost_resp = 1;
+    assert(exchange() == 3 && out[2] == 1 && sends == 3 && executions == 1);
+    wlink_ticket_t first = current;
+    uint8_t info[] = {0,0xfe};
+    callbacks[1](WLINK_CHANNEL_SWD, 0, first, info, sizeof(info));
+    drain();
+    assert(executions == 1 && !q[0].count);
+    copies = 12;
+    assert(exchange() == 3 && executions == 2 && q[0].count == 3);
+    copies = 0;
+    callbacks[1](WLINK_CHANNEL_SWD, 0, first, write_cmd, sizeof(write_cmd));
+    drain();
+    assert(executions == 2);
+    for (unsigned i = 0; i < 300; i++) assert(exchange() == 3);
+    assert(executions == 302);
+    wait_reply = true;
+    unsigned before = sends;
+    assert(exchange() == 3 && out[2] == 2 && sends == before+1);
+    wait_reply = false;
+    wrong = true;
+    assert(!exchange() && executions == 304);
+    wrong = false;
+    lost_resp = 5;
+    assert(!exchange() && executions == 305 && !lost_resp);
+    cancelled = true;
+    assert(!exchange() && executions == 306);
+    reboot = true;
+    before = sends;
+    assert(!exchange() && executions == 307 && sends == before+1);
+    callbacks[1](WLINK_CHANNEL_SWD, 0, first, write_cmd, sizeof(write_cmd));
+    drain();
+    assert(executions == 307);
+    assert(bridge_probe_exchange(info, sizeof(info), out, usb) == 3 && !out[0] && resets == 1);
+    session++;
+    callbacks[1](WLINK_CHANNEL_SWD, 0, (wlink_ticket_t){session, 1}, info, sizeof(info));
+    drain();
+    assert(executions == 309 && resets == 2);
+    puts("PASS host + slave: dropped requests and responses, retries, queue overflow, stale IDs,");
+    puts("     300 writes, WAIT, wrong reply, lost result, USB cancellation and peer reboot");
 }

@@ -1,50 +1,117 @@
-/*
- * SPDX-FileCopyrightText: 2026 Dbb
- *
- * SPDX-License-Identifier: Apache-2.0
- */
-
+// SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <string.h>
 
-/*
- * Private wire format of the ESP-NOW link.
- *
- * This header is not installed and no other component includes it: only
- * wireless_link.c does. Keeping the envelope here makes "callers cannot see frame
- * headers, message types or payload limits" a structural fact, not a convention.
- * The bytes on the wire are unchanged: frame = {type, role, seq, sub} + payload.
- */
+enum {
+    WL_HELLO = 0, WL_PING, WL_PONG, WL_SERIAL, WL_CONTROL, WL_DAP,
+    WL_HEADER = 28, WL_MTU = 250, WL_PAYLOAD = WL_MTU - WL_HEADER,
+    WL_HOST = 1, WL_SLAVE = 2
+};
+typedef struct {
+    uint8_t type, role, sub;
+    uint16_t size;
+    uint64_t sender, receiver;
+    uint32_t id;
+} wl_header_t;
 
-#include "wireless_link.h"
+static inline bool wl_valid(const wl_header_t *h)
+{
+    if (!h->sender || !h->id || (h->role != WL_HOST && h->role != WL_SLAVE) ||
+        (h->type != WL_CONTROL && h->sub) || h->size > WL_PAYLOAD) return false;
+    if (h->type == WL_HELLO) return !h->size && !h->receiver;
+    if (!h->receiver) return false;
+    switch (h->type) {
+    case WL_PING:
+    case WL_PONG: return !h->size;
+    case WL_SERIAL: return h->size > 0;
+    case WL_CONTROL:
+        return h->role == WL_HOST && ((h->sub == 0 && h->size == 4) ||
+                                      (h->sub == 1 && h->size == 2));
+    case WL_DAP: return h->size > 0 && h->size <= 64;
+    default: return false;
+    }
+}
 
-/** Message type bytes on the wire. Channels map 1:1 onto them. */
-typedef enum {
-    WLINK_MSG_BEACON = 0,   /*!< peer discovery, no payload */
-    WLINK_MSG_SERIAL,       /*!< WLINK_CHANNEL_SERIAL */
-    WLINK_MSG_SERIAL_CMD,   /*!< WLINK_CHANNEL_SERIAL_CMD */
-    WLINK_MSG_SWD,          /*!< WLINK_CHANNEL_SWD */
-    WLINK_MSG_MAX,
-} wlink_msg_type_t;
-
-#define WLINK_CHANNEL_COUNT        3
-
-/** Channel -> wire type, and the reverse (beacons have no channel). */
-#define WLINK_MSG_FROM_CHANNEL(ch) ((uint8_t)((ch) + 1))
-#define WLINK_CHANNEL_FROM_MSG(t)  ((wlink_channel_t)((t) - 1))
-
-/** Maximum ESP-NOW v1 payload minus the header. */
-#define WLINK_MAX_PAYLOAD   (250 - 4)
-
-/** Size of the fixed link header prepended to every message. */
-#define WLINK_HDR_LEN       4
-
-/** Beacon period. Beacons are sent for the lifetime of the link. */
-#define WLINK_BEACON_INTERVAL_MS 1000
-
-/** Fixed header that precedes every link message. */
-typedef struct __attribute__((packed)) {
-    uint8_t type;   /*!< wlink_msg_type_t */
-    uint8_t role;   /*!< wlink_role_t of the sender, used to pair opposite roles only */
-    uint8_t seq;    /*!< per-channel sequence number, used to match SWD responses */
-    uint8_t sub;    /*!< sub type, only meaningful for WLINK_MSG_SERIAL_CMD */
-} wlink_hdr_t;
+static inline void wl_put(uint8_t *p, uint64_t value, unsigned length)
+{
+    for (unsigned i = 0; i < length; i++) p[i] = (uint8_t)(value >> (8 * i));
+}
+static inline uint64_t wl_get(const uint8_t *p, unsigned length)
+{
+    uint64_t v = 0;
+    for (unsigned i = 0; i < length; i++) v |= (uint64_t)p[i] << (8 * i);
+    return v;
+}
+static inline void wl_encode(uint8_t *p, const wl_header_t *h)
+{
+    p[0] = 0xd2;
+    p[1] = 0;   /* V1 rejects role NONE before learning a peer. */
+    p[2] = 2;
+    p[3] = h->type;
+    p[4] = h->role;
+    p[5] = h->sub;
+    wl_put(p + 6, h->size, 2);
+    wl_put(p + 8, h->sender, 8);
+    wl_put(p + 16, h->receiver, 8);
+    wl_put(p + 24, h->id, 4);
+}
+static inline bool wl_decode(wl_header_t *h, const uint8_t *p, size_t n, uint8_t own_role)
+{
+    if (n < WL_HEADER || n > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != 2 ||
+        p[4] == own_role || wl_get(p + 6, 2) != n - WL_HEADER) return false;
+    *h = (wl_header_t){p[3], p[4], p[5], n - WL_HEADER, wl_get(p + 8, 8),
+                       wl_get(p + 16, 8), wl_get(p + 24, 4)};
+    return wl_valid(h);
+}
+/* Only discovery may use broadcast. A peer is not authorized by a HELLO. */
+static inline bool wl_route(const wl_header_t *h, const uint8_t *src, const uint8_t *dst,
+                            const uint8_t *own, const uint8_t *peer, uint32_t group)
+{
+    static const uint8_t all[6] = {255, 255, 255, 255, 255, 255};
+    if ((src[0] & 1) || !memcmp(src, own, 6) || (peer && memcmp(src, peer, 6))) return false;
+    if (h->type == WL_HELLO) return h->id == group && !memcmp(dst, all, 6);
+    return peer && !memcmp(dst, own, 6);
+}
+static inline bool wl_live(uint32_t generation, uint32_t now, uint32_t stamp, uint32_t timeout)
+{
+    return generation && now - stamp < timeout;
+}
+typedef struct {
+    uint64_t local, remote, candidate;
+    uint32_t challenge;
+} wl_session_t;
+static inline bool wl_accept_pong(wl_session_t *s, const wl_header_t *h)
+{
+    if (h->type != WL_PONG || h->receiver != s->local || !s->challenge ||
+        h->id != s->challenge || h->sender != s->candidate) return false;
+    s->remote = h->sender;
+    s->challenge = 0;
+    return true;
+}
+static inline bool wl_data_matches(const wl_session_t *s, const wl_header_t *h)
+{
+    return s->remote && h->type >= WL_SERIAL && h->receiver == s->local &&
+           h->sender == s->remote;
+}
+typedef struct { unsigned index, good, bad; } wl_rate_t;
+static inline unsigned wl_rate_update(wl_rate_t *r, bool success)
+{
+    static const unsigned rates[] = {1, 6, 12, 24};
+    if (success) {
+        r->bad = 0;
+        if (++r->good >= 128) {
+            if (r->index < 3) r->index++;
+            r->good = 0;
+        }
+    } else {
+        r->good = 0;
+        if (++r->bad >= 2) {
+            if (r->index) r->index--;
+            r->bad = 0;
+        }
+    }
+    return rates[r->index];
+}
