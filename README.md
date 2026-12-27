@@ -1,6 +1,6 @@
 # ESP-NOW-DAP
 
-**中文** | **[English](#english)**
+**中文** | **[English](#english)** · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [实测报告](docs/firmware-audit.md)
 
 ---
 

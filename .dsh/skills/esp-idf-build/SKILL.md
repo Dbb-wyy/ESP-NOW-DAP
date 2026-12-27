@@ -1,10 +1,10 @@
 ---
 name: esp-idf-build
-description: 在本仓库（ESP-NOW-DAP / END_nightly）用 ESP-IDF v6.0.2 构建验收固件。覆盖五个组合（wired、host、slave_s3、slave_c6、slave_c3）的命令、成功判据、体积采集与失败处理。任何需要编译本仓库的场合都先读本技能。
-whenToUse: 需要编译/验证构建 END_nightly 固件，或改动后要确认五个角色组合仍可编译时。
+description: 在本仓库（ESP-NOW-DAP / ESP-NOW_DAP）用 ESP-IDF v6.0.2 构建验收固件。覆盖五个组合（wired、host、slave_s3、slave_c6、slave_c3）的命令、成功判据、体积采集与失败处理。任何需要编译本仓库的场合都先读本技能。
+whenToUse: 需要编译/验证构建 ESP-NOW_DAP 固件，或改动后要确认五个角色组合仍可编译时。
 ---
 
-# ESP-IDF 构建技能（END_nightly）
+# ESP-IDF 构建技能（ESP-NOW_DAP）
 
 本文件是**编译动作的唯一合法流程**。不属于本技能的动作（烧录、上板、改源码、改配置默认值）一律不做。
 

@@ -1,6 +1,6 @@
-# Architecture of the END_nightly bridge
+# Architecture of the ESP-NOW_DAP bridge
 
-This document describes the component architecture of the END_nightly bridge as it stands in
+This document describes the component architecture of the ESP-NOW_DAP bridge as it stands in
 the final code. See `.agent/Plan_v2.md` for the execution plan and the acceptance records.
 
 Scope of this document: component boundaries, dependency rules, start-up order and interface

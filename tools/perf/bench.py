@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Performance bench for the END_nightly wireless bridge (Plan_v3 T1.1).
+"""Performance bench for the ESP-NOW_DAP wireless bridge (Plan_v3 T1.1).
 
 One command per case, producing the metrics defined in `docs/perf.md` §1 (D1):
 
