@@ -103,6 +103,18 @@ esp_err_t swd_handle_command(uint8_t cmd, uint16_t wValue,
     return ESP_ERR_NOT_SUPPORTED;
 }
 
+void debug_probe_swd_init_direct(void)
+{
+    _Static_assert(DEBUG_PROBE_PACKET_SIZE == DAP_PACKET_SIZE,
+                   "DEBUG_PROBE_PACKET_SIZE must equal DAP_PACKET_SIZE");
+    DAP_Setup();
+}
+
+size_t debug_probe_swd_execute(const uint8_t *request, uint8_t *response)
+{
+    return DAP_ProcessCommand(request, response) & 0xffffu;
+}
+
 static void swd_task(void *pvParameters)
 {
     size_t total_bytes = 0;
@@ -116,7 +128,7 @@ static void swd_task(void *pvParameters)
         ESP_LOG_BUFFER_HEXDUMP("req", request, total_bytes, ESP_LOG_DEBUG);
 
         int64_t started_us = esp_timer_get_time();
-        uint32_t resp_len = DAP_ProcessCommand(request, response) & 0xFFFF; //lower 16 bits are response len
+        uint32_t resp_len = debug_probe_swd_execute(request, response);
         int64_t busy_ms = (esp_timer_get_time() - started_us) / 1000;
 
         if (busy_ms >= 100) {
@@ -153,11 +165,7 @@ static esp_err_t swd_init(void)
         return ESP_FAIL;
     }
 
-    // Compile-time verification of packet size compatibility
-    _Static_assert(DEBUG_PROBE_PACKET_SIZE == DAP_PACKET_SIZE,
-                   "DEBUG_PROBE_PACKET_SIZE must equal DAP_PACKET_SIZE");
-
-    DAP_Setup();
+    debug_probe_swd_init_direct();
 
     BaseType_t res = xTaskCreatePinnedToCore(swd_task,
                      "swd_task",

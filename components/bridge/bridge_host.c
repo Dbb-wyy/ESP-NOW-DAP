@@ -11,6 +11,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "sdkconfig.h"
@@ -24,6 +25,7 @@
 #include "freertos/semphr.h"
 
 #include "bridge_priv.h"
+#include "bridge_swd_profile.h"
 #include "status_led.h"
 #include "usb_device.h"
 
@@ -34,18 +36,29 @@ static const char *TAG = "bridge";
 typedef struct {
     uint8_t len;
     uint8_t data[BRIDGE_SWD_PKT_SIZE];
+#if BRIDGE_SWD_PROFILE
+    int64_t received_us;
+#endif
 } bridge_host_swd_req_t;
 
 static RingbufHandle_t s_host_swd_sndbuf;
 static QueueHandle_t s_host_swd_q;
 static SemaphoreHandle_t s_host_swd_resp_sem;
-static volatile uint8_t s_host_swd_tx_seq;
-static bool s_host_probe_started;
+static SemaphoreHandle_t s_host_swd_resp_lock;
+static uint8_t s_host_swd_tx_seq;
+static bool s_host_swd_awaiting_response;
+static atomic_bool s_host_probe_started;
 
-/* Set when a request was abandoned: its late answer must not reach the host, which by
-   then waits for the answer of a newer request. */
-static uint8_t s_host_swd_dropped_seq;
-static bool s_host_swd_drop_valid;
+#if BRIDGE_SWD_PROFILE
+typedef struct {
+    bridge_swd_sample_t sample;
+    int64_t received_us;
+    uint8_t data[BRIDGE_SWD_PKT_SIZE];
+} bridge_swd_timed_response_t;
+
+static bridge_swd_sample_t s_swd_sample;
+static int64_t s_swd_sent_us;
+#endif
 
 /* Runs in the Wi-Fi task: hand the DAP answer over to the USB IN task. */
 static void bridge_host_swd_rx(wlink_channel_t channel, uint8_t sub, uint8_t seq,
@@ -59,29 +72,39 @@ static void bridge_host_swd_rx(wlink_channel_t channel, uint8_t sub, uint8_t seq
         return;
     }
 
-    if (s_host_swd_drop_valid && seq == s_host_swd_dropped_seq) {
-        /* Answer to the request we already reported as failed: the host has moved on. */
-        ESP_LOGW(TAG, "DAP response seq %u arrived after the request was abandoned, dropped",
-                 (unsigned)seq);
+    const size_t n = len > BRIDGE_SWD_PKT_SIZE ? BRIDGE_SWD_PKT_SIZE : len;
+
+    xSemaphoreTake(s_host_swd_resp_lock, portMAX_DELAY);
+    if (!s_host_swd_awaiting_response || seq != s_host_swd_tx_seq) {
+        xSemaphoreGive(s_host_swd_resp_lock);
+        BRIDGE_SWD_PKT_LOG("Ignoring duplicate or late DAP response seq %u", seq);
         return;
     }
 
-    if (seq != s_host_swd_tx_seq) {
-        ESP_LOGW(TAG, "Late DAP response for seq %u (waiting for %u), dropped",
-                 seq, (unsigned)s_host_swd_tx_seq);
-        return;
+    /* Publish at most one answer. Leave the request open if the ring is full. */
+#if BRIDGE_SWD_PROFILE
+    bridge_swd_timed_response_t response = {
+        .sample = s_swd_sample,
+        .received_us = esp_timer_get_time(),
+    };
+    response.sample.second_us = response.received_us - s_swd_sent_us;
+    memcpy(response.data, payload, n);
+    const bool queued = xRingbufferSend(s_host_swd_sndbuf, &response,
+                                        offsetof(bridge_swd_timed_response_t, data) + n, 0) == pdTRUE;
+#else
+    const bool queued = xRingbufferSend(s_host_swd_sndbuf, payload, n, 0) == pdTRUE;
+#endif
+    if (queued) {
+        s_host_swd_awaiting_response = false;
+        xSemaphoreGive(s_host_swd_resp_sem);
     }
+    xSemaphoreGive(s_host_swd_resp_lock);
 
-    size_t n = len > BRIDGE_SWD_PKT_SIZE ? BRIDGE_SWD_PKT_SIZE : len;
-
-    /* Non blocking: dropping one answer only costs an OpenOCD retry. */
-    if (xRingbufferSend(s_host_swd_sndbuf, payload, n, 0) != pdTRUE) {
+    if (!queued) {
         ESP_LOGW(TAG, "SWD response buffer full, dropping %u bytes", (unsigned)n);
         return;
     }
-
     BRIDGE_SWD_PKT_LOG("DAP response seq %u arrived over the link (%u bytes)", seq, (unsigned)n);
-    xSemaphoreGive(s_host_swd_resp_sem);
 }
 
 static void bridge_host_swd_relay_task(void *arg)
@@ -122,7 +145,15 @@ static void bridge_host_swd_relay_task(void *arg)
         }
 
         const uint8_t seq = wlink_next_seq();
+        const int64_t sent_at = esp_timer_get_time();
+        xSemaphoreTake(s_host_swd_resp_lock, portMAX_DELAY);
         s_host_swd_tx_seq = seq;
+#if BRIDGE_SWD_PROFILE
+        s_swd_sent_us = sent_at;
+        s_swd_sample = (bridge_swd_sample_t) {seq, req.data[0], sent_at - req.received_us, 0, 0};
+#endif
+        s_host_swd_awaiting_response = true;
+        xSemaphoreGive(s_host_swd_resp_lock);
 
         status_led_notify_activity(STATUS_LED_ACT_SWD);
 
@@ -131,7 +162,6 @@ static void bridge_host_swd_relay_task(void *arg)
          * receives as well. So fall through here rather than dropping the request.
          */
         bool delivered = false;
-        int64_t sent_at = esp_timer_get_time();
         for (int attempt = 0; attempt < CONFIG_WLINK_SWD_RETRIES; attempt++) {
             if (wlink_send(WLINK_CHANNEL_SWD, 0, seq, req.data, req.len) != ESP_OK) {
                 ESP_LOGW(TAG, "Cannot send the DAP request seq %u", seq);
@@ -144,16 +174,18 @@ static void bridge_host_swd_relay_task(void *arg)
 
             if (xSemaphoreTake(s_host_swd_resp_sem, pdMS_TO_TICKS(CONFIG_WLINK_SWD_TIMEOUT_MS)) == pdTRUE) {
                 delivered = true;
-                int64_t took_ms = (esp_timer_get_time() - sent_at) / 1000;
-                if (took_ms >= BRIDGE_SWD_SLOW_MS) {
-                    ESP_LOGW(TAG, "DAP request seq %u (cmd 0x%02x, %u bytes) took %" PRId64
-                             " ms to be answered", seq, req.len > 0 ? req.data[0] : 0,
-                             (unsigned)req.len, took_ms);
-                }
                 break;
             }
 
             BRIDGE_SWD_PKT_LOG("DAP request seq %u timed out, attempt %d", seq, attempt + 1);
+        }
+
+        if (!delivered) {
+            /* A response may have won the race after the final timed wait. */
+            xSemaphoreTake(s_host_swd_resp_lock, portMAX_DELAY);
+            delivered = xSemaphoreTake(s_host_swd_resp_sem, 0) == pdTRUE;
+            s_host_swd_awaiting_response = false;
+            xSemaphoreGive(s_host_swd_resp_lock);
         }
 
         if (!delivered) {
@@ -163,14 +195,6 @@ static void bridge_host_swd_relay_task(void *arg)
              * the USB level by stalling the endpoint. The host tool then sees a transfer
              * error within a second and can retry, instead of waiting forever.
              */
-            s_host_swd_dropped_seq = seq;
-            s_host_swd_drop_valid = true;
-
-            /* An answer cannot be queued after this point, but clear whatever a previous
-               request left behind so the next answer is read on its own. */
-            while (xSemaphoreTake(s_host_swd_resp_sem, 0) == pdTRUE) {
-            }
-
             usb_device_vendor_abort_pending();
 
             ESP_LOGW(TAG, "DAP request seq %u was not answered after %d attempts, link is %s, "
@@ -178,7 +202,12 @@ static void bridge_host_swd_relay_task(void *arg)
                      seq, CONFIG_WLINK_SWD_RETRIES,
                      wlink_peer_ready() ? "paired" : "still unpaired");
         } else {
-            s_host_swd_drop_valid = false;
+            const int64_t took_ms = (esp_timer_get_time() - sent_at) / 1000;
+            if (took_ms >= BRIDGE_SWD_SLOW_MS) {
+                ESP_LOGW(TAG, "DAP request seq %u (cmd 0x%02x, %u bytes) took %" PRId64
+                         " ms to be answered", seq, req.len > 0 ? req.data[0] : 0,
+                         (unsigned)req.len, took_ms);
+            }
         }
     }
 }
@@ -214,8 +243,9 @@ esp_err_t bridge_probe_init(void)
     s_host_swd_sndbuf = xRingbufferCreate(8 * 1024, RINGBUF_TYPE_NOSPLIT);
     s_host_swd_q = xQueueCreate(8, sizeof(bridge_host_swd_req_t));
     s_host_swd_resp_sem = xSemaphoreCreateBinary();
+    s_host_swd_resp_lock = xSemaphoreCreateMutex();
 
-    if (!s_host_swd_sndbuf || !s_host_swd_q || !s_host_swd_resp_sem) {
+    if (!s_host_swd_sndbuf || !s_host_swd_q || !s_host_swd_resp_sem || !s_host_swd_resp_lock) {
         ESP_LOGE(TAG, "Cannot allocate the SWD relay objects");
         return ESP_ERR_NO_MEM;
     }
@@ -244,6 +274,9 @@ esp_err_t bridge_probe_process_data(const uint8_t *data, size_t len)
 
     bridge_host_swd_req_t req = { .len = (uint8_t)len };
     memcpy(req.data, data, len);
+#if BRIDGE_SWD_PROFILE
+    req.received_us = esp_timer_get_time();
+#endif
 
     if (xQueueSend(s_host_swd_q, &req, 0) != pdTRUE) {
         ESP_LOGW(TAG, "SWD request queue full, dropping %u bytes", (unsigned)len);
@@ -259,12 +292,39 @@ uint8_t *bridge_probe_get_data_to_send(size_t *len, TickType_t timeout)
     if (!s_host_swd_sndbuf) {
         return NULL;
     }
+#if BRIDGE_SWD_PROFILE
+    static bridge_swd_profile_t profile;
+    static int64_t last_reply_us;
+    size_t stored;
+    void *item = xRingbufferReceive(s_host_swd_sndbuf, &stored, timeout);
+    const int64_t now = esp_timer_get_time();
+    if (!item) {
+        if (now - last_reply_us >= 2000000) {
+            bridge_swd_profile_report(&profile, "host");
+        }
+        return NULL;
+    }
+
+    /* Ring buffers only guarantee 4-byte alignment. Copy the timing header out. */
+    bridge_swd_timed_response_t response;
+    const size_t header_len = offsetof(bridge_swd_timed_response_t, data);
+    memcpy(&response, item, header_len);
+    response.sample.third_us = now - response.received_us;
+    bridge_swd_profile_add(&profile, response.sample);
+    last_reply_us = now;
+    *len = stored - header_len;
+    return (uint8_t *)item + header_len;
+#else
     return xRingbufferReceive(s_host_swd_sndbuf, len, timeout);
+#endif
 }
 
 void bridge_probe_free_sent_data(uint8_t *data)
 {
     if (s_host_swd_sndbuf && data) {
+#if BRIDGE_SWD_PROFILE
+        data -= offsetof(bridge_swd_timed_response_t, data);
+#endif
         vRingbufferReturnItem(s_host_swd_sndbuf, data);
     }
 }

@@ -31,6 +31,19 @@ _Static_assert(DEBUG_PROBE_PACKET_SIZE == 64, "must match the USB bulk endpoint 
 esp_err_t debug_probe_init(void);
 
 /**
+ * Initialize synchronous SWD on the calling CPU. Use one serialized caller on
+ * this CPU for all subsequent commands. This mode does not start the USB worker.
+ */
+void debug_probe_swd_init_direct(void);
+
+/**
+ * Execute one CMSIS-DAP packet. Both buffers must hold DEBUG_PROBE_PACKET_SIZE
+ * bytes. Returns the size of the response.
+ */
+size_t debug_probe_swd_execute(const uint8_t *request, uint8_t *response);
+
+
+/**
  * @brief Get debug probe protocol capabilities
  *
  * Retrieves the protocol capabilities of the debug probe, which describes

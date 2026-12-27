@@ -50,15 +50,8 @@
 /* Maximum DAP packet on the wire, matches DAP_PACKET_SIZE / EUB_VENDORD_EPSIZE. */
 #define BRIDGE_SWD_PKT_SIZE 64
 
-/*
- * Depth of the slave SWD request queue, and of the sequence list that tracks the
- * requests which were accepted but not answered yet. The list has to cover the
- * queue plus whatever the DAP engine still holds (1024 byte ring buffers holding
- * 64 byte packets); the host is stop-and-wait, so in practice one or two entries
- * are in use.
- */
+/* Depth of the slave SWD request queue. */
 #define BRIDGE_SWD_REQ_QUEUE_DEPTH 8
-#define BRIDGE_SWD_SEQ_FIFO_DEPTH 32
 
 /* Sub types carried on WLINK_CHANNEL_SERIAL_CMD (the link frame envelope is private). */
 #define BRIDGE_SERCMD_LINE_CODING 0u   /*!< payload: uint32_t baud, little endian */

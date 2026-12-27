@@ -7,7 +7,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/ringbuf.h"
+#include "freertos/semphr.h"
 #include "tusb.h"
 #include "device/usbd_pvt.h"
 #include "tusb_config.h"
@@ -33,20 +33,19 @@ typedef struct {
 static eub_vendord_interface_t s_eub_vendord_itf;
 static const uint8_t s_rhport = 0;
 
-/* A DAP packet was accepted and its answer has not been handed to the endpoint yet. */
-static volatile bool s_answer_pending;
-/* The probe backend reported that the answer of that packet is not coming. */
-static volatile bool s_abort_requested;
-/* The IN endpoint is stalled because that answer is not coming anymore. */
-static volatile bool s_in_stalled;
+static StaticSemaphore_t s_request_lock_storage;
+static SemaphoreHandle_t s_request_lock;
+/* A zero deadline means there is no pending answer. */
+static int64_t s_answer_deadline_us;
+static bool s_abort_requested;
+static bool s_in_stalled;
 
 /* The sender task polls in this granularity, so a reported failure reaches the host
    well inside a second instead of waiting for a full timeout. */
 #define EUB_VENDORD_IN_POLL_MS   50
 /* Backstop: give up even if the probe backend never reports the failure. */
-#define EUB_VENDORD_IN_TIMEOUT_MS 2000
+#define EUB_VENDORD_IN_TIMEOUT_US 2000000LL
 #define EUB_VENDORD_IN_POLL_TICKS pdMS_TO_TICKS(EUB_VENDORD_IN_POLL_MS)
-#define EUB_VENDORD_IN_TIMEOUT_TICKS pdMS_TO_TICKS(EUB_VENDORD_IN_TIMEOUT_MS)
 
 static void eub_vendord_release_in_stall(void)
 {
@@ -59,14 +58,14 @@ static void eub_vendord_release_in_stall(void)
     ESP_LOGI(TAG, "Vendor IN endpoint released, the host can read again");
 }
 
-/* Runs in the sender task, like every other usbd_edpt_*() call of this file. */
+/* Both stall helpers are called with s_request_lock held. */
 static void eub_vendord_stall_pending(void)
 {
-    if (s_in_stalled || !s_answer_pending) {
+    if (s_in_stalled || !s_answer_deadline_us) {
         return;
     }
 
-    s_answer_pending = false;
+    s_answer_deadline_us = 0;
     s_in_stalled = true;
     usbd_edpt_stall(s_rhport, s_eub_vendord_itf.ep_in);
     ESP_LOGW(TAG, "No answer for the last DAP packet, vendor IN endpoint stalled");
@@ -76,13 +75,16 @@ static void eub_vendord_stall_pending(void)
    sender task do the endpoint work. */
 void usb_device_vendor_abort_pending(void)
 {
-    s_abort_requested = true;
+    xSemaphoreTake(s_request_lock, portMAX_DELAY);
+    s_abort_requested = s_answer_deadline_us != 0;
+    xSemaphoreGive(s_request_lock);
 }
 
 static void eub_vendord_init(void)
 {
     ESP_LOGD(TAG, "%s", __func__);
 
+    s_request_lock = xSemaphoreCreateMutexStatic(&s_request_lock_storage);
     memset(&s_eub_vendord_itf, 0x00, sizeof(s_eub_vendord_itf));
 }
 
@@ -90,11 +92,13 @@ static void eub_vendord_reset(uint8_t rhport)
 {
     ESP_LOGD(TAG, "%s", __func__);
 
+    xSemaphoreTake(s_request_lock, portMAX_DELAY);
     s_eub_vendord_itf.ep_in = 0;
     s_eub_vendord_itf.ep_out = 0;
-    s_answer_pending = false;
+    s_answer_deadline_us = 0;
     s_abort_requested = false;
     s_in_stalled = false;
+    xSemaphoreGive(s_request_lock);
     /* do not reset the FreeRTOS handlers */
 }
 
@@ -254,7 +258,11 @@ static bool eub_vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t r
         return true;
     } else if (ep_dir == TUSB_DIR_OUT) {
         /* A new request means the host came back after an error, so let it read again. */
+        xSemaphoreTake(s_request_lock, portMAX_DELAY);
         eub_vendord_release_in_stall();
+        s_answer_deadline_us = esp_timer_get_time() + EUB_VENDORD_IN_TIMEOUT_US;
+        s_abort_requested = false;
+        xSemaphoreGive(s_request_lock);
 
         const usb_device_ops_t *ops = usb_device_get_ops();
         esp_err_t process_result = (ops != NULL && ops->probe_process_data != NULL)
@@ -264,9 +272,6 @@ static bool eub_vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t r
             ESP_LOGW(TAG, "Debug probe failed to process data: %s", esp_err_to_name(process_result));
             eub_abort();
         }
-
-        /* From here on the host waits for exactly one answer on the IN endpoint. */
-        s_answer_pending = true;
 
         // Prepare for next incoming data
         if (!eub_endpt_transfer(rhport, ep_addr, s_eub_vendord_itf.epout_buf, EUB_VENDORD_EPSIZE)) {
@@ -283,7 +288,6 @@ static bool eub_vendord_xfer_cb(uint8_t rhport, uint8_t ep_addr, xfer_result_t r
 static void usb_send_task(void *pvParameters)
 {
     size_t total_bytes;
-    uint32_t waited = 0;
 
     ESP_LOGI(TAG, "usb_send_task is ready!");
 
@@ -296,33 +300,27 @@ static void usb_send_task(void *pvParameters)
 
         uint8_t *buf_copy = ops->probe_get_data_to_send(&total_bytes, EUB_VENDORD_IN_POLL_TICKS);
 
+        xSemaphoreTake(s_request_lock, portMAX_DELAY);
         if (buf_copy == NULL) {
-            if (s_abort_requested) {
-                /* The probe backend knows that this answer will never come: tell the host
-                   right away instead of letting its bulk IN read hang. */
+            if (s_abort_requested ||
+                (s_answer_deadline_us && esp_timer_get_time() >= s_answer_deadline_us)) {
                 s_abort_requested = false;
                 eub_vendord_stall_pending();
-                continue;
             }
-
-            waited += EUB_VENDORD_IN_POLL_MS;
-            if (waited >= EUB_VENDORD_IN_TIMEOUT_MS) {
-                waited = 0;
-                eub_vendord_stall_pending();
-            }
+            xSemaphoreGive(s_request_lock);
             continue;
         }
 
-        waited = 0;
+        s_answer_deadline_us = 0;
         s_abort_requested = false;
         eub_vendord_release_in_stall();
+        xSemaphoreGive(s_request_lock);
 
         if (!eub_endpt_transfer(s_rhport, s_eub_vendord_itf.ep_in, buf_copy, total_bytes)) {
             ESP_LOGE(TAG, "USB transfer error on EP:%x", s_eub_vendord_itf.ep_in);
             eub_abort();
         }
 
-        s_answer_pending = false;
         ops->probe_free_sent_data(buf_copy);
     }
 
