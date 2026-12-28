@@ -32,13 +32,14 @@ static wl_session_t session;
 static atomic_uint generation, ready_generation, last_live;
 static _Atomic(wlink_rx_cb_t) handlers[WLINK_CHANNEL_COUNT];
 static SemaphoreHandle_t tx_lock, tx_idle;
-static QueueHandle_t rx_queue, uart_queue, serial_tx;
+static QueueHandle_t rx_queue, uart_queue, serial_tx, serial_ack_tx, serial_ack_rx;
 static atomic_int feedback;
 static atomic_uint rate;
 static atomic_uint mac_ok, mac_fail, rejected, rx_drop, tx_fail;
 static atomic_uint dap_ok, dap_fail, retransmits, slowest, uart_drop;
 static atomic_int rssi, beacon_rssi;
-static uint32_t serial_id, serial_last;
+static uint32_t serial_last;
+static atomic_uint serial_retry, serial_timeout, serial_duplicate, serial_rx_busy;
 static wl_rate_t adaptive = { .index = 3 };
 
 typedef struct {
@@ -131,7 +132,10 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
                           uint64_t destination, const void *data, size_t len,
                           const wlink_guard_t *guard)
 {
-    const TickType_t timeout = pdMS_TO_TICKS(30) + 1;
+    /* UART ACKs and data yield while a DAP transaction is using the radio slot. */
+    const TickType_t timeout =
+        type == WL_SERIAL || type == WL_CONTROL || type == WL_SERIAL_ACK
+            ? 0 : pdMS_TO_TICKS(30) + 1;
     if (len > WL_PAYLOAD || (len && !data)) return ESP_ERR_INVALID_ARG;
     if (xSemaphoreTake(tx_lock, timeout) != pdTRUE) return ESP_ERR_TIMEOUT;
     esp_err_t err = ESP_ERR_INVALID_STATE;
@@ -140,10 +144,7 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
         if (!ticket.generation || ticket.generation != generation) goto finish;
         if (role == WLINK_ROLE_HOST && !session.confirmed) goto finish;
         destination = session.remote;
-        if (type != WL_DAP) {
-            if (serial_id == UINT32_MAX) goto finish;
-            ticket.id = ++serial_id;
-        }
+
     }
     wl_header_t header = {type, role, sub, len, session.local, destination, ticket.id};
     if (!wl_valid(&header)) goto finish;
@@ -171,7 +172,7 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
         err = esp_now_send(unicast ? peer : broadcast, buf, WL_HEADER + len);
     if (err != ESP_OK) xSemaphoreGive(tx_idle);
 finish:
-    if (err != ESP_OK) tx_fail++;
+    if (err != ESP_OK && (timeout || err != ESP_ERR_TIMEOUT)) tx_fail++;
     xSemaphoreGive(tx_lock);
     return err;
 }
@@ -208,17 +209,64 @@ esp_err_t wlink_send_serial(wlink_channel_t channel, uint8_t sub, const void *da
 static void serial_sender(void *arg)
 {
     serial_frame_t msg;
+    uint32_t tx_generation = 0, serial_id = 0;
     while (true) {
         if (!xQueueReceive(serial_tx, &msg, portMAX_DELAY)) continue;
-        if (transmit(msg.type, msg.sub, msg.ticket, 0, msg.data, msg.size, NULL) != ESP_OK)
+        if (msg.ticket.generation != wlink_generation()) {
             uart_drop++;
+            continue;
+        }
+        if (tx_generation != msg.ticket.generation) {
+            tx_generation = msg.ticket.generation;
+            serial_id = 0;
+        }
+        if (serial_id == UINT32_MAX) {
+            uart_drop++;
+            continue;
+        }
+        msg.ticket.id = ++serial_id;
+        xQueueReset(serial_ack_rx);
+        const uint32_t start = now_ms();
+        unsigned sent = 0;
+        bool accepted = false;
+        while (sent < 6 && now_ms() - start < 300 && tx_generation == wlink_generation()) {
+            if (transmit(msg.type, msg.sub, msg.ticket, 0, msg.data, msg.size, NULL) != ESP_OK) {
+                vTaskDelay(1);
+                continue;
+            }
+            if (sent++) serial_retry++;
+            wlink_ticket_t ack;
+            if (xQueueReceive(serial_ack_rx, &ack, pdMS_TO_TICKS(30) + 1) &&
+                ack.generation == tx_generation && ack.id == msg.ticket.id) {
+                accepted = true;
+                break;
+            }
+        }
+        if (!accepted) {
+            uart_drop++;
+            serial_timeout++;
+        }
+    }
+}
+
+static void serial_ack_sender(void *arg)
+{
+    wlink_ticket_t ack;
+    while (xQueueReceive(serial_ack_tx, &ack, portMAX_DELAY) == pdTRUE) {
+        const uint32_t start = now_ms();
+        while (ack.generation == wlink_generation() && now_ms() - start < 100) {
+            if (transmit(WL_SERIAL_ACK, 0, ack, 0, NULL, 0, NULL) == ESP_OK) break;
+            vTaskDelay(1);
+            /* A newer cumulative acknowledgment supersedes a pending duplicate. */
+            xQueueReceive(serial_ack_tx, &ack, 0);
+        }
     }
 }
 
 static void on_receive(const esp_now_recv_info_t *info, const uint8_t *p, int len)
 {
     if (!info || !info->src_addr || !info->des_addr || !p || len < WL_HEADER ||
-        len > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != 2) return;
+        len > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != WL_VERSION) return;
     rx_frame_t item = {.size = len, .rssi = info->rx_ctrl ? info->rx_ctrl->rssi : 0};
     memcpy(item.src, info->src_addr, 6);
     memcpy(item.dst, info->des_addr, 6);
@@ -322,14 +370,24 @@ static void dispatch(const rx_frame_t *rx)
         else rx_drop++;
         return;
     }
+    if (h.type == WL_SERIAL_ACK) {
+        xQueueOverwrite(serial_ack_rx, &ticket);
+        return;
+    }
     if (h.id <= serial_last) {
-        rejected++;
+        serial_duplicate++;
+        ticket.id = serial_last;
+        xQueueOverwrite(serial_ack_tx, &ticket);
+        return;
+    }
+    serial_frame_t msg = {.type = h.type, .sub = h.sub, .ticket = ticket, .size = h.size};
+    memcpy(msg.data, data, h.size);
+    if (xQueueSend(uart_queue, &msg, 0) != pdTRUE) {
+        serial_rx_busy++;
         return;
     }
     serial_last = h.id;
-    serial_frame_t msg = {.type = h.type, .sub = h.sub, .ticket = ticket, .size = h.size};
-    memcpy(msg.data, data, h.size);
-    if (!xQueueSend(uart_queue, &msg, 0)) uart_drop++;
+    xQueueOverwrite(serial_ack_tx, &ticket);
 }
 
 void wlink_report_transaction(bool success, unsigned attempts, int64_t elapsed_us)
@@ -351,12 +409,14 @@ static void report(void)
 #if CONFIG_WLINK_STATS
     ESP_LOGI(TAG, "v2 gen=%u up=%d rate=%u unicast_dbm=%d beacon_dbm=%d mac_ok=%u mac_fail=%u "
              "tx_err=%u rx_drop=%u rejected=%u uart_drop=%u dap_ok=%u dap_fail=%u retry=%u peak_us=%u "
-             "heap_min=%u link_stack_min=%u",
+             "heap_min=%u link_stack_min=%u uart_retry=%u uart_timeout=%u uart_duplicate=%u uart_rx_busy=%u",
              (unsigned)generation, wlink_link_up(), (unsigned)rate, (int)rssi, (int)beacon_rssi,
              (unsigned)mac_ok, (unsigned)mac_fail, (unsigned)tx_fail, (unsigned)rx_drop,
              (unsigned)rejected, (unsigned)uart_drop, (unsigned)dap_ok, (unsigned)dap_fail,
              (unsigned)retransmits, atomic_exchange(&slowest, 0),
-             (unsigned)esp_get_minimum_free_heap_size(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
+             (unsigned)esp_get_minimum_free_heap_size(), (unsigned)uxTaskGetStackHighWaterMark(NULL),
+             (unsigned)serial_retry, (unsigned)serial_timeout,
+             (unsigned)serial_duplicate, (unsigned)serial_rx_busy);
 #endif
 }
 
@@ -408,9 +468,11 @@ esp_err_t wlink_init(wlink_role_t identity)
     rx_queue = xQueueCreate(16, sizeof(rx_frame_t));
     uart_queue = xQueueCreate(12, sizeof(serial_frame_t));
     serial_tx = xQueueCreate(12, sizeof(serial_frame_t));
+    serial_ack_tx = xQueueCreate(1, sizeof(wlink_ticket_t));
+    serial_ack_rx = xQueueCreate(1, sizeof(wlink_ticket_t));
     tx_lock = xSemaphoreCreateMutex();
     tx_idle = xSemaphoreCreateBinary();
-    if (!rx_queue || !uart_queue || !serial_tx || !tx_lock || !tx_idle) return ESP_ERR_NO_MEM;
+    if (!rx_queue || !uart_queue || !serial_tx || !serial_ack_tx || !serial_ack_rx || !tx_lock || !tx_idle) return ESP_ERR_NO_MEM;
     xSemaphoreGive(tx_idle);
     esp_err_t err = nvs_flash_init();
     if (err != ESP_OK) return err;
@@ -430,9 +492,10 @@ esp_err_t wlink_init(wlink_role_t identity)
     ESP_ERROR_CHECK(esp_now_register_send_cb(on_sent));
     ESP_ERROR_CHECK(esp_now_register_recv_cb(on_receive));
     if (xTaskCreate(uart_worker, "link_uart", 4096, NULL, 4, NULL) != pdPASS ||
-        xTaskCreate(serial_sender, "link_tx", 3584, NULL, 4, NULL) != pdPASS ||
+        xTaskCreate(serial_sender, "link_tx", 3584, NULL, 3, NULL) != pdPASS ||
+        xTaskCreate(serial_ack_sender, "link_ack", 3584, NULL, 3, NULL) != pdPASS ||
         xTaskCreate(link_worker, "wlink", 5120, NULL, 8, NULL) != pdPASS) return ESP_ERR_NO_MEM;
-    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d (v2)",
+    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d (wire v3)",
              role == WLINK_ROLE_HOST ? "HOST" : "SLAVE", MAC2STR(own), CONFIG_WLINK_CHANNEL);
     return ESP_OK;
 }

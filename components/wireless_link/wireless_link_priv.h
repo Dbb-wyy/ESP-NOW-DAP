@@ -6,7 +6,8 @@
 #include <string.h>
 
 enum {
-    WL_HELLO = 0, WL_PING, WL_PONG, WL_SERIAL, WL_CONTROL, WL_DAP,
+    WL_HELLO = 0, WL_PING, WL_PONG, WL_SERIAL, WL_CONTROL, WL_DAP, WL_SERIAL_ACK,
+    WL_VERSION = 3,
     WL_HEADER = 28, WL_MTU = 250, WL_PAYLOAD = WL_MTU - WL_HEADER,
     WL_HOST = 1, WL_SLAVE = 2
 };
@@ -30,6 +31,7 @@ static inline bool wl_valid(const wl_header_t *h)
     case WL_CONTROL:
         return h->role == WL_HOST && ((h->sub == 0 && h->size == 4) ||
                                       (h->sub == 1 && h->size == 2));
+    case WL_SERIAL_ACK: return !h->size;
     case WL_DAP: return h->size > 0 && h->size <= 64;
     default: return false;
     }
@@ -49,7 +51,7 @@ static inline void wl_encode(uint8_t *p, const wl_header_t *h)
 {
     p[0] = 0xd2;
     p[1] = 0;   /* V1 rejects role NONE before learning a peer. */
-    p[2] = 2;
+    p[2] = WL_VERSION;
     p[3] = h->type;
     p[4] = h->role;
     p[5] = h->sub;
@@ -60,7 +62,7 @@ static inline void wl_encode(uint8_t *p, const wl_header_t *h)
 }
 static inline bool wl_decode(wl_header_t *h, const uint8_t *p, size_t n, uint8_t own_role)
 {
-    if (n < WL_HEADER || n > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != 2 ||
+    if (n < WL_HEADER || n > WL_MTU || p[0] != 0xd2 || p[1] || p[2] != WL_VERSION ||
         p[4] == own_role || wl_get(p + 6, 2) != n - WL_HEADER) return false;
     *h = (wl_header_t){p[3], p[4], p[5], n - WL_HEADER, wl_get(p + 8, 8),
                        wl_get(p + 16, 8), wl_get(p + 24, 4)};

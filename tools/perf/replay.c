@@ -17,12 +17,19 @@ static void protocol(void)
     uint8_t frame[WL_MTU + 1] = {0};
     wl_header_t h = {WL_DAP, WL_HOST, 0, 1, 0x102, 0x304, 0x12345678}, got;
     wl_encode(frame, &h);
-    const uint8_t wire[] = {0xd2,0,2,5,1,0,1,0, 2,1,0,0,0,0,0,0,
+    const uint8_t wire[] = {0xd2,0,WL_VERSION,5,1,0,1,0, 2,1,0,0,0,0,0,0,
                            4,3,0,0,0,0,0,0, 0x78,0x56,0x34,0x12};
     assert(sizeof(wire) == WL_HEADER && !memcmp(frame, wire, sizeof(wire)));
     for (unsigned n = 0; n <= sizeof(frame); n++)
         assert(wl_decode(&got, frame, n, WL_SLAVE) == (n == WL_HEADER+1));
     assert(!wl_decode(&got, frame, WL_HEADER+1, WL_HOST));
+    wl_header_t ack = {WL_SERIAL_ACK, WL_SLAVE, 0, 0, 0x304, 0x102, h.id};
+    wl_encode(frame, &ack);
+    assert(wl_decode(&got, frame, WL_HEADER, WL_HOST) && got.id == ack.id);
+    assert(!wl_decode(&got, frame, WL_HEADER + 1, WL_HOST));
+    frame[2] = 2;
+    assert(!wl_decode(&got, frame, WL_HEADER, WL_HOST));
+    wl_encode(frame, &h);
     for (unsigned i = 0; i < 6; i++) {
         frame[i] ^= 0x80;
         assert(!wl_decode(&got, frame, WL_HEADER+1, WL_SLAVE));
