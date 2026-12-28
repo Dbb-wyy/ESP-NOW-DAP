@@ -1,8 +1,15 @@
 # tools/perf — 性能测量工具（Plan_v3 T1.1）
 
+当前串口、波形和并发测试共用 [STM32F103 统一测试固件](../../firmware_test/stm32f103/README.md)。
 `bench.py` 用一条命令跑出 `docs/perf.md` §1 定义的三个口径之一，输出 JSON + Markdown
 （含参数快照、原始样本、n/min/p50/mean/p95/max、每次失败的分类与重试记录）。
 **不属于固件构建**，不改 `main/` 与 `components/`。
+
+## 实测输出
+
+串口压力和波形测试默认保存 result.json，包含各次读回的大小和 SHA-256。异常轮次保留供排查的日志和串口捕获，异常读回保留对应二进制。添加 `--keep-raw` 可保留全部读回、日志、串口原始数据及波形 CSV。
+
+本机 perf_out 下的 backups 存原片备份，baselines 存对照数据，results 存实测记录，releases 存压缩构建归档，tmp 存临时数据。历史重复镜像以硬链接共享空间，按只读归档使用。cleanup-index.json 记录原片备份的新路径和已清理的空文件。
 
 ## 环境
 

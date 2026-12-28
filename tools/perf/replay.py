@@ -74,5 +74,6 @@ if __name__ == "__main__":
     parser.add_argument("--strict", action="store_true", help="compatibility flag, now always strict")
     parser.parse_args()
     test_bridge()
-    for test in ("test_uart_scheduler.py", "test_usb_host.py", "test_dap_guard.py", "test_bench.py"):
+    for test in ("test_uart_scheduler.py", "test_usb_host.py", "test_dap_guard.py", "test_bench.py",
+                 "test_uart_stress.py"):
         subprocess.run([sys.executable, "-B", HERE / test], check=True)

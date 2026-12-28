@@ -1,5 +1,6 @@
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -25,6 +26,18 @@ class FrameDecoderTests(unittest.TestCase):
         self.assertEqual(decoder.echoes, [4])
         self.assertEqual(decoder.unframed_bytes, 5)
         self.assertEqual(decoder.buffer, stress.MAGIC[:1])
+
+    def test_wave_accepts_little_endian_fields_and_checks_fill(self):
+        body = stress.MAGIC + b"\x04" + struct.pack("<IIH", 300, 10000, 2400) + b"\x21" * 17
+        valid = body + struct.pack("<H", stress.binascii.crc_hqx(body, 0xffff))
+        invalid = body[:-1] + b"\x00"
+        invalid += struct.pack("<H", stress.binascii.crc_hqx(invalid, 0xffff))
+        decoder = stress.FrameDecoder(wave=True)
+        decoder.feed(valid[:11])
+        decoder.feed(valid[11:] + invalid + packet(3, 0))
+        self.assertEqual(decoder.wave_samples, [(300, 10000, 2400)])
+        self.assertEqual(decoder.bad_payload, 1)
+        self.assertEqual(decoder.bad_type, 1)
 
     def test_crc_type_and_payload_failure_are_separate(self):
         decoder = stress.FrameDecoder()
@@ -105,7 +118,69 @@ class IntegrityTests(unittest.TestCase):
         self.assertIn("swd_hash", stress.integrity_issues(result, "bad"))
 
 
+class DemoModeTests(unittest.TestCase):
+    def test_mode_transition_checks_image_and_waits_for_both_acknowledgments(self):
+        args = SimpleNamespace(elf=Path("/test firmware/demo.elf"),
+                               demo_symbols={"demo_mode": "0x2000000c", "demo_active": "0x20000008"})
+        with tempfile.TemporaryDirectory() as out, patch.object(stress, "openocd") as openocd:
+            out = Path(out)
+            (out / "mode.log").write_text("DEMO_MODE_ACK_5\n")
+            openocd.return_value.wait.return_value = 0
+            args.elf = out / "demo.elf"
+            args.elf.with_suffix(".bin").write_bytes(b"demo")
+            (out / "mode.log.flash").write_bytes(b"wrong")
+            with self.assertRaisesRegex(RuntimeError, "Flash differs"):
+                stress.set_demo_mode(args, out, 5, "mode.log")
+            self.assertEqual(openocd.call_count, 1)
+            (out / "mode.log.flash").write_bytes(b"demo")
+            stress.set_demo_mode(args, out, 5, "mode.log")
+            commands, = openocd.call_args.args[2]
+        self.assertLess(commands.index("mww 0x2000000c 0"), commands.index("0] == 0"))
+        self.assertLess(commands.index("0] == 0"), commands.index("mww 0x2000000c 5"))
+        self.assertLess(commands.index("mww 0x2000000c 5"), commands.index("0] == 5"))
+
+    def test_failed_capture_requests_idle(self):
+        with tempfile.TemporaryDirectory() as out:
+            argv = ["uart_stress.py", "unused", str(Path(out) / "capture"), "--mode", "wave"]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(stress, "demo_symbols", return_value={"stress_stats": "0x200001a8"}), \
+                    patch.object(stress, "capture", side_effect=OSError("read failed")), \
+                    patch.object(stress, "set_demo_mode") as set_mode:
+                with self.assertRaisesRegex(OSError, "read failed"):
+                    stress.main()
+        self.assertEqual(set_mode.call_args.args[2:], (0, "quiet.log"))
+
+    def test_wave_csv_and_rate_across_timestamp_wrap(self):
+        samples = [(0, 0xffffffec, 600), (1, 13, 640), (2, 47, 680)]
+        with tempfile.TemporaryDirectory() as out:
+            out = Path(out)
+            self.assertAlmostEqual(stress.write_wave(out, samples), 2000 / 67)
+            self.assertEqual((out / "wave.csv").read_text().splitlines(),
+                             ["sequence,target_ms,rpm", "0,4294967276,600", "1,13,640", "2,47,680"])
+
+
 class CaptureTests(unittest.TestCase):
+    def test_wave_never_writes_to_the_serial_port(self):
+        now = 0
+
+        def read(_size):
+            nonlocal now
+            now += 2_000_000
+            return b""
+
+        args = SimpleNamespace(mode="wave", port="unused", seconds=.01, period_ms=10, drain_ms=0, reads=0)
+        serial = MagicMock(in_waiting=0, read=Mock(side_effect=read))
+        with tempfile.TemporaryDirectory() as out, \
+                patch.object(stress.serial, "Serial", return_value=serial), \
+                patch.object(stress.time, "monotonic_ns", side_effect=lambda: now), \
+                patch.object(stress, "set_demo_mode") as set_mode:
+            _, sent, slots, swd, _ = stress.capture(args, Path(out))
+
+        self.assertEqual((sent, slots, swd), (0, 0, None))
+        serial.write.assert_not_called()
+        self.assertEqual(set_mode.call_args.args[2:], (4, "mode.log"))
+
+
     def test_delayed_reader_skips_slots_without_drift_or_swd_extension(self):
         now_ms = 0
         write_times = []

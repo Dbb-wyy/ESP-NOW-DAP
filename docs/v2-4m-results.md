@@ -60,6 +60,6 @@ V1 有柜时连续 2999/3000、间隔 32/50，移柜后连续 3000/3000、两轮
 
 | 目录 | 内容 |
 |---|---|
-| `perf_out/releases/v2-b7eea2dae6/` | 五种构建及 SHA256SUMS |
-| `perf_out/v2-live-QtiiXY/` | 两组 32 KiB 读回、OpenOCD 日志和三份查询 CSV |
-| `perf_out/flash-4m-pGPb0Z/` | 原片备份、最终读回、逐档日志和十轮 program 日志 |
+| `perf_out/releases/v2-b7eea2dae6.tar.gz` | 五种构建及 SHA256SUMS |
+| `perf_out/results/v2-live-QtiiXY/` | 两组 32 KiB 读回、OpenOCD 日志和三份查询 CSV |
+| `perf_out/results/flash-4m-pGPb0Z/` | 最终读回、逐档日志和十轮 program 日志，原片备份见 perf_out/backups |

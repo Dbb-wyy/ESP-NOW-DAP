@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Measure p01 fixture frame integrity and concurrent OpenOCD read throughput."""
+"""Measure STM32F103 fixture frame integrity and concurrent OpenOCD read throughput."""
 import argparse
 import binascii
+from contextlib import nullcontext
+import csv
 import hashlib
 import json
 import math
@@ -24,6 +26,12 @@ TARGET_PREFIX = ("stream_started", "down_valid", "down_gaps", "down_invalid",
                  "uart_error_events", "echo_started")
 TARGET_DIAGNOSTICS = ("uart_ore", "uart_fe", "uart_ne", "rx_dropped_bytes", "echo_dropped_frames")
 TARGET_FIELDS = {1: TARGET_PREFIX, 2: TARGET_PREFIX + TARGET_DIAGNOSTICS}
+DEMO_MODES = {"idle": 0, "uart": 1, "swd": 2, "mixed": 3, "wave": 4, "mixed-wave": 5}
+DEMO_ECHO = {"uart", "mixed"}
+DEMO_WAVE = {"wave", "mixed-wave"}
+DEMO_SWD = {"swd", "mixed", "mixed-wave"}
+DEMO_SYMBOLS = ("stress_stats", "demo_mode", "demo_active")
+DEMO_ELF = Path(__file__).resolve().parents[2] / "firmware_test/stm32f103/build/demo.elf"
 
 
 def encode(sequence):
@@ -32,7 +40,9 @@ def encode(sequence):
 
 
 class FrameDecoder:
-    def __init__(self):
+    def __init__(self, wave=False):
+        self.wave = wave
+        self.wave_samples = []
         self.buffer = bytearray()
         self.stream = []
         self.echoes = []
@@ -65,7 +75,12 @@ class FrameDecoder:
                 continue
 
             kind = pkt[2]
-            if kind not in (2, 3):
+            if self.wave and kind == 4:
+                if pkt[13:-2] != b"\x21" * 17:
+                    self.bad_payload += 1
+                else:
+                    self.wave_samples.append(struct.unpack_from("<IIH", pkt, 3))
+            elif self.wave or kind not in (2, 3):
                 self.bad_type += 1
             elif pkt[7:-2] != bytes([kind ^ 0x25]) * 23:
                 self.bad_payload += 1
@@ -73,6 +88,19 @@ class FrameDecoder:
                 sequence, = struct.unpack_from("<I", pkt, 3)
                 (self.stream if kind == 2 else self.echoes).append(sequence)
             del self.buffer[:FRAME]
+
+
+def write_wave(out, samples, *, keep_raw=True):
+    if keep_raw:
+        with (out / "wave.csv").open("w", newline="") as file:
+            writer = csv.writer(file)
+            writer.writerow(("sequence", "target_ms", "rpm"))
+            writer.writerows(samples)
+    if len(samples) >= 2:
+        elapsed_ms = (samples[-1][1] - samples[0][1]) % SEQUENCE_MODULUS
+        if elapsed_ms:
+            return 1000 * (len(samples) - 1) / elapsed_ms
+    return None
 
 
 def stream_metrics(stream):
@@ -162,6 +190,66 @@ def stop(process):
             process.wait()
 
 
+def demo_symbols(elf):
+    if not elf.is_file() or not elf.with_suffix(".bin").is_file():
+        raise ValueError(f"Expected both {elf} and {elf.with_suffix('.bin')}")
+    listing = subprocess.run(["arm-none-eabi-nm", "--defined-only", str(elf)], check=True,
+                             capture_output=True, text=True).stdout
+    symbols = {}
+    for line in listing.splitlines():
+        match = re.fullmatch(r"([0-9a-fA-F]+) [BbDd] (\w+)", line.strip())
+        if match and match[2] in DEMO_SYMBOLS:
+            address = int(match[1], 16)
+            if address < 0x20000000 or address + (44 if match[2] == "stress_stats" else 4) > 0x20005000 or address % 4:
+                raise ValueError(f"Invalid SRAM address for {match[2]} in {elf}")
+            symbols[match[2]] = f"0x{address:08x}"
+    missing = set(DEMO_SYMBOLS) - symbols.keys()
+    if missing:
+        raise ValueError(f"Missing symbols in {elf}: {', '.join(sorted(missing))}")
+    return symbols
+
+
+def check_demo_image(args, out, log_name):
+    # OpenOCD verify_image can overwrite live SRAM with its target CRC routine.
+    expected = args.elf.with_suffix(".bin").read_bytes()
+    if not 0 < len(expected) <= 65536:
+        raise ValueError("Invalid F103 image length")
+    path = out / (log_name + ".flash")
+    process = openocd(args, out, [f"dump_image {path.name} 0x08000000 {len(expected)}"],
+                      log_name + ".check")
+    try:
+        if process.wait(timeout=15) or path.read_bytes() != expected:
+            raise RuntimeError("Flash differs from demo.bin, refusing to write RAM")
+    finally:
+        stop(process)
+
+
+def set_demo_mode(args, out, mode, log_name):
+    mode_address = args.demo_symbols["demo_mode"]
+    active_address = args.demo_symbols["demo_active"]
+    check_demo_image(args, out, log_name)
+    steps = []
+    for value in (0, mode) if mode else (0,):
+        steps += [
+            f"mww {mode_address} {value}",
+            f"for {{set attempt 0}} {{$attempt < 100}} {{incr attempt}} {{"
+            f"if {{[lindex [read_memory {active_address} 32 1] 0] == {value}}} {{break}}; sleep 10}}",
+            f'if {{$attempt == 100}} {{error "demo_active did not reach {value}"}}',
+        ]
+    marker = f"DEMO_MODE_ACK_{mode}"
+    # One Tcl command aborts all subsequent steps if verification or a write fails.
+    # The marker confirms OpenOCD reached the end.
+    process = openocd(args, out, ["; ".join((*steps, f"echo {marker}"))], log_name)
+    try:
+        if process.wait(timeout=30) == 0 and marker in (out / log_name).read_text().splitlines():
+            return
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        stop(process)
+    raise RuntimeError(f"Could not confirm demo mode {mode}. See {out / log_name}")
+
+
 def read_stats(args, out):
     size = len(TARGET_FIELDS[args.stats_version]) * 4
     process = openocd(args, out, [f"dump_image stats.bin {args.stats} {size}"], "stats.log")
@@ -169,37 +257,50 @@ def read_stats(args, out):
         if process.wait(timeout=15) == 0:
             return decode_target_stats((out / "stats.bin").read_bytes(), args.stats_version)
     except (subprocess.TimeoutExpired, FileNotFoundError, struct.error):
+        pass
+    finally:
         stop(process)
     return (), {}
 
 
 def capture(args, out):
-    decoder = FrameDecoder()
+    mode = getattr(args, "mode", None)
+    sends = mode is None or mode in DEMO_ECHO
+    decoder = FrameDecoder(wave=mode in DEMO_WAVE)
     all_bytes = bytearray()
     sent = slot = 0
     swd = swd_start = swd_end = None
     swd_timed_out = False
-    uart = serial.Serial(port=None, baudrate=BAUD, timeout=.002, write_timeout=.3, exclusive=True)
-    uart.port = args.port
-    uart.dtr = True
-    uart.rts = False
-    with uart:
-        uart.reset_input_buffer()
+    uart = None
+    if sends or mode in DEMO_WAVE:
+        uart = serial.Serial(port=None, baudrate=BAUD, timeout=.002, write_timeout=.3, exclusive=True)
+        uart.port = args.port
+        uart.dtr = True
+        uart.rts = False
+    with uart if uart is not None else nullcontext():
+        if uart is not None:
+            if mode is not None:
+                # Drain queued CDC data while the previous stream is stopped.
+                set_demo_mode(args, out, 0, "prepare.log")
+                time.sleep(.35)
+            uart.reset_input_buffer()
+        if mode is not None:
+            set_demo_mode(args, out, DEMO_MODES[mode], "mode.log")
         start = time.monotonic_ns()
         period = max(1, round(args.period_ms * NS_PER_MS))
         send_duration = max(1, round(args.seconds * NS_PER_SECOND))
-        send_slots = (send_duration + period - 1) // period
+        send_slots = (send_duration + period - 1) // period if sends else 0
         send_end = start + send_duration
         capture_end = send_end + round(args.drain_ms * NS_PER_MS)
         try:
             while (now := time.monotonic_ns()) < capture_end:
                 if now < send_end:
-                    if swd is None and args.reads and sent >= 10:
+                    if swd is None and args.reads and (not sends or sent >= 10):
                         swd_start = (now - start) / NS_PER_SECOND
                         swd = openocd(args, out, [f"dump_image block{i}.bin 0x08000000 32768"
                                                   for i in range(args.reads)], "swd.log")
                         now = time.monotonic_ns()
-                    if start + slot * period <= now < send_end:
+                    if sends and start + slot * period <= now < send_end:
                         # Drop expired time slots and issue at most one write per loop.
                         slot = (now - start) // period + 1
                         if uart.write(encode(sent)) != FRAME:
@@ -207,9 +308,12 @@ def capture(args, out):
                         sent += 1
                 if swd is not None and swd_end is None and swd.poll() is not None:
                     swd_end = (time.monotonic_ns() - start) / NS_PER_SECOND
-                chunk = uart.read(uart.in_waiting or 1)
-                all_bytes.extend(chunk)
-                decoder.feed(chunk)
+                if uart is not None:
+                    chunk = uart.read(uart.in_waiting or 1)
+                    all_bytes.extend(chunk)
+                    decoder.feed(chunk)
+                else:
+                    time.sleep(max(0, min(.01, (capture_end - now) / NS_PER_SECOND)))
 
             if swd is not None and swd_end is None:
                 try:
@@ -236,8 +340,20 @@ def integrity_issues(result, expected=None):
     if result.get("stream_counter_conflict"):
         issues.append("stream_counter_conflict")
     counts = result["target_counters_named"]
-    if not result["sent"] or not result["stream"]:
-        issues.append("no_traffic")
+    mode = result["profile"].get("mode")
+    if mode is None or mode in DEMO_ECHO:
+        if not result["sent"] or not result["stream"]:
+            issues.append("no_traffic")
+    elif mode in DEMO_WAVE:
+        rate = result["wave_rate_hz"]
+        if rate is None or not 28 <= rate <= 32:
+            issues.append("wave_rate")
+        if counts.get("echo_started"):
+            issues.append("unexpected_echo")
+    elif any(counts.values()):
+        issues.append("unexpected_uart_traffic")
+    if mode is not None and result["unframed_bytes"]:
+        issues.append("unframed_uart")
     if counts.get("down_valid") != result["sent"]:
         issues.append("down_valid")
     issues.extend(key for key in ("down_gaps", "down_invalid", "uart_error_events",
@@ -255,19 +371,44 @@ def integrity_issues(result, expected=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port")
+    parser.add_argument("port", help="CDC port, or - for idle/SWD-only mode")
     parser.add_argument("out", type=Path)
     parser.add_argument("--probe", default="ECDA3B94B2F0")
-    parser.add_argument("--stats", required=True, help="stress_stats address from fixture ELF")
-    parser.add_argument("--stats-version", type=int, choices=TARGET_FIELDS, default=1,
+    parser.add_argument("--mode", choices=DEMO_MODES, help="test a mode of the single F103 demo image")
+    parser.add_argument("--elf", type=Path, help="demo ELF with matching sibling .bin")
+    parser.add_argument("--stats", help="legacy stress_stats address from fixture ELF")
+    parser.add_argument("--stats-version", type=int, choices=TARGET_FIELDS,
                         help="counter layout, 1 for the legacy image and 2 for the interrupt fixture")
-    parser.add_argument("--seconds", type=float, default=20, help="fixed time window for host sends")
+    parser.add_argument("--seconds", type=float, default=20, help="measurement window in seconds")
     parser.add_argument("--period-ms", type=float, default=10)
-    parser.add_argument("--drain-ms", type=float, default=500, help="receive-only time after host sends")
-    parser.add_argument("--reads", type=int, default=8)
+    parser.add_argument("--drain-ms", type=float, help="additional receive-only time in milliseconds")
+    parser.add_argument("--reads", type=int, help="number of 32 KiB SWD dumps when enabled")
     parser.add_argument("--expect-sha256", help="known-good SHA-256 for the complete 32 KiB read")
+    parser.add_argument("--keep-raw", action="store_true", help="keep full captures, wave CSV and OpenOCD logs")
     parser.add_argument("--strict", action="store_true", help="also fail on UART defects and missed load")
     args = parser.parse_args()
+    if args.mode is None:
+        if args.stats is None:
+            parser.error("--stats is required without --mode")
+        if args.elf is not None:
+            parser.error("--elf requires --mode")
+        args.stats_version = args.stats_version or 1
+    else:
+        if args.stats is not None or args.stats_version not in (None, 2):
+            parser.error("--mode derives the stats address and uses layout version 2")
+        if (args.port == "-") != (args.mode not in DEMO_ECHO | DEMO_WAVE):
+            parser.error("use - as the port for idle/SWD-only, and a CDC port for UART modes")
+        if args.mode in DEMO_ECHO and args.period_ms != 10:
+            parser.error("the demo UART modes use a fixed 10 ms send period")
+        if args.mode not in DEMO_SWD and args.reads not in (None, 0):
+            parser.error("--reads requires a mode with SWD")
+        if args.mode in DEMO_SWD and args.reads == 0:
+            parser.error("SWD modes require at least one read")
+        args.stats_version = 2
+    if args.reads is None:
+        args.reads = 8 if args.mode is None or args.mode in DEMO_SWD else 0
+    if args.drain_ms is None:
+        args.drain_ms = 500 if args.mode is None or args.mode in DEMO_ECHO else 0
     if args.expect_sha256:
         if not args.reads or not re.fullmatch("[0-9a-fA-F]{64}", args.expect_sha256):
             parser.error("--expect-sha256 needs --reads > 0 and a 64-digit hex digest")
@@ -281,34 +422,77 @@ def main():
     if args.reads < 0:
         parser.error("--reads must be nonnegative")
 
+    if args.mode is not None:
+        args.elf = (args.elf or DEMO_ELF).resolve()
+        try:
+            args.demo_symbols = demo_symbols(args.elf)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            parser.error(str(error))
+        args.stats = args.demo_symbols["stress_stats"]
+
     out = args.out.resolve()
     out.mkdir(parents=True)
-    decoder, sent, send_slots, swd, swd_timing = capture(args, out)
-    stats, counters = read_stats(args, out)
-    blocks = [(out / f"block{i}.bin").read_bytes() for i in range(args.reads)
-              if (out / f"block{i}.bin").exists()]
-    digests = [hashlib.sha256(block).hexdigest() for block in blocks if len(block) == 32768]
+    try:
+        decoder, sent, send_slots, swd, swd_timing = capture(args, out)
+        stats, counters = read_stats(args, out)
+    finally:
+        if args.mode is not None:
+            set_demo_mode(args, out, 0, "quiet.log")
+    readbacks = []
+    for index in range(args.reads):
+        path = out / f"block{index}.bin"
+        data = path.read_bytes() if path.exists() else None
+        readbacks.append(dict(file=path.name, size=len(data) if data is not None else None,
+                              sha256=hashlib.sha256(data).hexdigest() if data is not None else None))
+    digests = [item["sha256"] for item in readbacks if item["size"] == 32768]
     rates = [float(rate) for rate in re.findall(r"\(([\d.]+) KiB/s\)",
              (out / "swd.log").read_text())] if swd is not None else []
+    stream = decoder.stream
+    if args.mode in DEMO_WAVE:
+        stream = [sample[0] for sample in decoder.wave_samples]
     result = dict(sent=sent, send_slots=send_slots, send_slots_missed=send_slots - sent,
-                  **checked_stream_metrics(decoder.stream, counters), **echo_metrics(decoder.echoes, sent),
+                  **checked_stream_metrics(stream, counters), **echo_metrics(decoder.echoes, sent),
                   bad_frames=decoder.bad_crc + decoder.bad_type + decoder.bad_payload,
                   bad_crc=decoder.bad_crc, bad_type=decoder.bad_type, bad_payload=decoder.bad_payload,
                   unframed_bytes=decoder.unframed_bytes, buffered_bytes=len(decoder.buffer),
                   target_counters=stats, target_counters_named=counters,
-                  blocks=len(digests), hashes=sorted(set(digests)),
+                  blocks=len(digests), readbacks=readbacks, hashes=sorted(set(digests)),
                   swd_median=statistics.median(rates) if rates else None,
                   swd_rc=swd.returncode if swd is not None else None, **swd_timing,
                   profile=dict(baud=BAUD, seconds=args.seconds, period_ms=args.period_ms,
                                drain_ms=args.drain_ms, reads=args.reads, stats_version=args.stats_version))
+    if args.mode is not None:
+        result["profile"]["mode"] = args.mode
+    if args.mode in DEMO_WAVE:
+        result["wave_rate_hz"] = write_wave(out, decoder.wave_samples, keep_raw=args.keep_raw)
     result["expected_sha256"] = args.expect_sha256
     result["integrity_issues"] = integrity_issues(result, args.expect_sha256)
     (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    needs_stream = args.mode is None or args.mode in DEMO_ECHO | DEMO_WAVE
+    failed = ((needs_stream and not stream) or not stats or len(digests) != args.reads
+              or len(set(digests)) > 1 or (swd is not None and swd.returncode))
+    if not args.keep_raw:
+        # Without a trusted hash, retain all differing samples for comparison.
+        reference = args.expect_sha256
+        if reference is None and len(set(digests)) == 1:
+            reference = digests[0]
+        for item in readbacks:
+            if item["size"] == 32768 and item["sha256"] == reference:
+                (out / item["file"]).unlink()
+        # Image checks all succeeded if the run reached this point.
+        for path in out.glob("*.log.flash"):
+            path.unlink()
+        (out / "stats.bin").unlink(missing_ok=True)
+        if not failed and not result["integrity_issues"]:
+            (out / "serial.raw").unlink(missing_ok=True)
+            for path in out.iterdir():
+                if path.name.endswith((".log", ".log.check")):
+                    path.unlink()
     print(json.dumps(result), flush=True)
-    if (not decoder.stream or not stats or len(digests) != args.reads or len(set(digests)) > 1
-            or (swd is not None and swd.returncode)):
+    if failed:
         raise SystemExit(1)
-    if "swd_hash" in result["integrity_issues"] or (args.strict and result["integrity_issues"]):
+    mandatory_issues = {"swd_hash", "wave_rate"}
+    if mandatory_issues.intersection(result["integrity_issues"]) or (args.strict and result["integrity_issues"]):
         raise SystemExit(2)
 
 

@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.16)
+set(CMAKE_SYSTEM_NAME Generic)
+set(CMAKE_SYSTEM_PROCESSOR arm)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
+set(CMAKE_C_COMPILER arm-none-eabi-gcc)
+set(CMAKE_ASM_COMPILER arm-none-eabi-gcc)
+project(f103_demo C ASM)
+add_executable(demo Core/Src/main.c Core/Src/system_stm32f1xx.c startup_stm32f103xb.s)
+set(script "${CMAKE_CURRENT_SOURCE_DIR}/STM32F103xx_FLASH.ld")
+set_target_properties(demo PROPERTIES SUFFIX ".elf" LINK_DEPENDS "${script}")
+target_include_directories(demo PRIVATE Drivers/CMSIS/Include Drivers/CMSIS/Device/ST/STM32F1xx/Include)
+target_compile_definitions(demo PRIVATE STM32F103xB)
+target_compile_options(demo PRIVATE -mcpu=cortex-m3 -mthumb -Og -g3 -Wall -Wextra -ffunction-sections -fdata-sections)
+target_link_options(demo PRIVATE -mcpu=cortex-m3 -mthumb -T${script} -nostartfiles --specs=nano.specs -Wl,--gc-sections,-Map=demo.map)
+add_custom_command(OUTPUT demo.bin
+    COMMAND arm-none-eabi-objcopy -O binary $<TARGET_FILE:demo> demo.bin
+    DEPENDS demo VERBATIM)
+add_custom_target(image ALL DEPENDS demo.bin)

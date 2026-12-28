@@ -10,11 +10,11 @@ S3 主机 + C6 从机运行标签 `v2-s3-c6-4m-20261228`，通过原版 OpenOCD 
 | 64 MHz | 2035 / 2026 | 2085 / 38 | 2025 | 23 | 8/8 / 36.54 |
 | 64 MHz 复跑 | 2013 / 1892 | 1992 / 290 | 1755 | 161 | 6/8 / 23.54 |
 
-两轮 64 MHz 各检测到一次上行序号非递增。复跑在第七次读回失败，OpenOCD 报内存读取和 Disconnect 错误。吞吐仅统计六次完成读回，不含失败的时间。两轮完成文件的 SHA-256 相同。计数缺口为相邻完整帧的正向跳号之和。检测结果同时覆盖无线、USB 和实体 UART，不能直接解释为空口丢包率。每轮统计目标 RAM 内的 UART 错误、CRC 错误、下行接收和回显，避免仅靠回显把两个方向混算。原始数据见本机 `perf_out/uart-stress-v2-baseline*`。
+两轮 64 MHz 各检测到一次上行序号非递增。复跑在第七次读回失败，OpenOCD 报内存读取和 Disconnect 错误。吞吐仅统计六次完成读回，不含失败的时间。两轮完成文件的 SHA-256 相同。计数缺口为相邻完整帧的正向跳号之和。检测结果同时覆盖无线、USB 和实体 UART，不能直接解释为空口丢包率。每轮统计目标 RAM 内的 UART 错误、CRC 错误、下行接收和回显，避免仅靠回显把两个方向混算。原始数据见本机 `perf_out/baselines/uart-stress-v2-baseline*`。
 
 ## 历史测试方法（旧夹具）
 
-`tools/perf/build_p01_uart_stress.py` 从 p01 创建临时副本并构建，终端显示镜像目录和 `stress_stats` 地址。F103 已备份时，可用 OpenOCD 烧录该临时目录的 `build/p01.bin`。每轮前复位 F103，让目标计数和主机序列都从零开始。测试期间目标运行，Flash 走只读路径。使用 ESP-IDF 的 Python 或其他带 pyserial 的解释器运行如下命令。
+当前入口已迁移到 [统一测试固件](../firmware_test/stm32f103/README.md)。以下仅记录旧版流程。旧版脚本从 p01 创建临时副本并构建，终端显示镜像目录和 `stress_stats` 地址。F103 已备份时，可用 OpenOCD 烧录该临时目录的 `build/p01.bin`。每轮前复位 F103，让目标计数和主机序列都从零开始。测试期间目标运行，Flash 走只读路径。使用 ESP-IDF 的 Python 或其他带 pyserial 的解释器运行如下命令。
 
 ```bash
 python3 tools/perf/uart_stress.py "$CDC_PORT" perf_out/uart-test \
@@ -33,7 +33,7 @@ python3 tools/perf/uart_stress.py "$CDC_PORT" perf_out/uart-test \
 
 ## 阶段 1 · v3 近距离复盘（2026-12-28）
 
-S3 + C6，0.5–1 米，桥固件 0c3ebac（串口实现 8799d63），F103 64 MHz 轮询夹具，115200 8N1，每帧 32 B。原版 OpenOCD 请求 20 MHz SWD。每轮读 8 × 32 KiB，从本机 `perf_out/uart-near-ijp8r3/` 重新核对全部 24 份读回，与旧夹具基准 SHA-256 一致。
+S3 + C6，0.5–1 米，桥固件 0c3ebac（串口实现 8799d63），F103 64 MHz 轮询夹具，115200 8N1，每帧 32 B。原版 OpenOCD 请求 20 MHz SWD。每轮读 8 × 32 KiB，从本机 `perf_out/results/uart-near-ijp8r3/` 重新核对全部 24 份读回，与旧夹具基准 SHA-256 一致。
 
 | 试次 | PC 周期 | PC 发送 / 目标 CRC 通过 | 上行完整 / 原口径正向跳号 | 唯一回显 | 目标 UART 错误 | SWD 中位 KiB/s |
 |---|---|---|---|---|---|---|
@@ -71,7 +71,7 @@ S3 + C6，0.5–1 米，桥固件 0c3ebac（串口实现 8799d63），F103 64 MH
 用同一个 p01 中断版镜像比较 v3 和 v4，保持摆位、供电、SWD 请求值与负载一致。先近距离串口独跑（--reads 0）和并发，再做 4 米对照。每轮前复位目标，保留原 Flash 完整备份，结束后恢复并校验。使用 ELF 给出的计数地址。本次 44 B 布局保留旧 6 项，新增 ORE、FE、NE、接收环溢出字节与回显队列溢出帧。
 
 ```bash
-python3 tools/perf/uart_stress.py "$CDC_PORT" perf_out/uart-v4-near-01 \
+python3 tools/perf/uart_stress.py "$CDC_PORT" perf_out/results/uart-v4-near-01 \
   --stats 0x200001c4 --stats-version 2 --seconds 22 --period-ms 10 --reads 8 --strict
 ```
 
@@ -91,6 +91,23 @@ ESP-IDF 6.0.2，五组目标与角色、镜像、分区、flash_args 和 size �
 | slave_s3 | S3 | DIRAM 135937 / 341760 | 604490 + 126388 | 848891 | 2 / 0 |
 | slave_c3 | C3 | DRAM 116662 / 321296 | 650822 + 116136 | 864156 | 1 / 0 |
 
-首条警告为 `CMake Deprecation Warning at CMakeLists.txt:3 (cmake_minimum_required):`，另有 TinyUSB 对 FreeRTOS 的依赖声明提醒。归档在本机 `perf_out/releases/uart-wire4-fd2d886-rc1/`，含 SOURCE.sha256 和 SHA256SUMS。基于 fd2d886 的未提交候选，不能仅凭基线提交复现。
+首条警告为 `CMake Deprecation Warning at CMakeLists.txt:3 (cmake_minimum_required):`，另有 TinyUSB 对 FreeRTOS 的依赖声明提醒。归档在本机 `perf_out/releases/uart-wire4-fd2d886-rc1.tar.gz`，含 SOURCE.sha256 和 SHA256SUMS。基于 fd2d886 的未提交候选，不能仅凭基线提交复现。
 
 主代理负责协议、集成和构建。esp_scan 选用 gpt-6-luna 复核原始证据和窗口风险，esp_worker 选用 gpt-6.2-sol 更新 p01 和 PC 工具。调度指定模型与角色配置相同，独立计量及实际额度未知。复核后将整窗丢弃改为逐帧过期。回放覆盖 ACK、队列、乱序、控制命令、会话和 DAP 争用，USB、DAP、基准工具及压测脚本离线通过。尚未连接设备。
+
+## 统一 F103 固件验收（2026-12-28）
+
+V2 工作树，S3 + C6，128 B DAP，OpenOCD 0.12，SWD 请求 20 MHz。保持现有接线，距离未重新测量。一次烧入后切换六种模式，idle 1 秒，其余各 10 秒。每轮 SWD 读取 6 × 32 KiB，全部在窗口内完成，18 块 SHA-256 均匹配烧入后的参考读回。原始结果在本机 perf_out/results/f103-demo-rc1/run3。
+
+| 模式 | 主动上行有效帧 / 序号缺口 / CRC 错误 | 唯一回显 / 发送 | SWD 中位 KiB/s | 严格检查 |
+|---|---|---|---:|---|
+| idle | 0 / 0 / 0 | — | — | 通过 |
+| swd | 0 / 0 / 0 | — | 50.30 | 通过 |
+| uart | 1045 / 16 / 16 | 1000 / 1000 | — | 未通过 |
+| mixed | 1044 / 12 / 11 | 1000 / 1000 | 48.53 | 未通过 |
+| wave | 303 / 0 / 0 | — | — | 通过 |
+| mixed-wave | 302 / 0 / 0 | — | 47.47 | 通过 |
+
+CRC 统计覆盖所有接收帧。两轮双向压力下 F103 均收到 1000 个有效下行帧，分别记录 60、42 次 USART 噪声标志，无溢出或帧格式错误。无法仅凭这些计数确认上行错误来源。两轮波形均约 30 Hz。短测未覆盖远距离、长稳和界面延迟。测试后恢复原程序，64 KiB 全量比对一致，CPU 运行中。
+
+协作记录：Luna（gpt-6-luna）核对依赖，Sol（gpt-6.2-sol）编写主机脚本与测试，主代理负责目标固件、集成、文档和实板验收。主代理具体型号及各方额度用量未知。修正静默休眠、运行时校验占用 SRAM、波形填充字节及跨轮残留问题。主机单元测试 16 项通过。

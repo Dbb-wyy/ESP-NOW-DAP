@@ -1,7 +1,9 @@
 /* p01 USART1 fixture. Host sends type 1. Target streams type 2 and echoes type 3. */
-#include "main.h"
-#include "usart.h"
+#include "stm32f1xx.h"
+#include <stdbool.h>
 #include <string.h>
+
+static volatile uint32_t ticks;
 
 enum { FRAME_SIZE = 32, PERIOD_MS = 10, RX_SIZE = 256, ECHO_SIZE = 16 };
 enum {
@@ -38,6 +40,13 @@ static void frame(uint8_t kind, uint32_t sequence)
     outgoing[1] = 0x5a;
     outgoing[2] = kind;
     memcpy(outgoing + 3, &sequence, sizeof sequence);
+    if (kind == 4) {
+        uint32_t ms = ticks;
+        uint32_t step = sequence % 120;
+        uint16_t rpm = 600 + (step <= 60 ? step : 120 - step) * 40;
+        memcpy(outgoing + 7, &ms, sizeof ms);
+        memcpy(outgoing + 11, &rpm, sizeof rpm);
+    }
     uint16_t value = crc(outgoing);
     memcpy(outgoing + FRAME_SIZE - 2, &value, sizeof value);
     sent = 0;
@@ -112,16 +121,74 @@ void USART1_IRQHandler(void)
     rx_head = next_head;
 }
 
-void stress_run(void)
-{
-    /* Only the ISR advances the RX head, and only the main loop advances the tail. */
-    HAL_NVIC_SetPriority(USART1_IRQn, 0, 0);
-    USART1->CR3 |= USART_CR3_EIE;
-    USART1->CR1 |= USART_CR1_RXNEIE;
-    HAL_NVIC_EnableIRQ(USART1_IRQn);
 
-    uint32_t next = HAL_GetTick();
+enum { IDLE, UART, SWD, MIXED, WAVE, MIXED_WAVE };
+volatile uint32_t demo_mode;
+volatile uint32_t demo_active;
+
+void SysTick_Handler(void)
+{
+    ++ticks;
+}
+
+static void board_init(void)
+{
+    /* HSI / 2 x 16, APB2 64 MHz and APB1 32 MHz. SWD pins stay untouched. */
+    FLASH->ACR = FLASH_ACR_PRFTBE | FLASH_ACR_LATENCY_2;
+    RCC->CFGR = RCC_CFGR_PPRE1_DIV2 | RCC_CFGR_PLLMULL16;
+    RCC->CR |= RCC_CR_PLLON;
+    while (!(RCC->CR & RCC_CR_PLLRDY)) {}
+    RCC->CFGR |= RCC_CFGR_SW_PLL;
+    while ((RCC->CFGR & RCC_CFGR_SWS) != RCC_CFGR_SWS_PLL) {}
+    SystemCoreClockUpdate();
+    SysTick_Config(SystemCoreClock / 1000);
+    RCC->APB2ENR |= RCC_APB2ENR_IOPAEN | RCC_APB2ENR_USART1EN;
+    /* PA9 alternate push-pull, PA10 floating input. */
+    GPIOA->CRH = (GPIOA->CRH & ~0xff0U) | 0x4b0U;
+    USART1->BRR = (SystemCoreClock + 57600U) / 115200U;
+    USART1->CR1 = USART_CR1_UE | USART_CR1_TE;
+    NVIC_SetPriority(USART1_IRQn, 1);
+    NVIC_EnableIRQ(USART1_IRQn);
+}
+
+static void switch_mode(uint32_t mode)
+{
+    __disable_irq();
+    USART1->CR1 = USART_CR1_UE | USART_CR1_TE;
+    USART1->CR3 = 0;
+    (void)USART1->SR;
+    (void)USART1->DR;
+    NVIC_ClearPendingIRQ(USART1_IRQn);
+    rx_head = rx_tail = 0;
+    echo_head = echo_tail = echo_count = expected = used = 0;
+    for (unsigned i = 0; i < ST_COUNT; ++i) stress_stats[i] = 0;
+    if (mode == UART || mode == MIXED) {
+        USART1->CR3 = USART_CR3_EIE;
+        USART1->CR1 |= USART_CR1_RE | USART_CR1_RXNEIE;
+    }
+    __DMB();
+    demo_active = mode;
+    __enable_irq();
+}
+
+int main(void)
+{
+    board_init();
+    uint32_t next = 0, phase = 0;
     for (;;) {
+        uint32_t mode = demo_mode;
+        if (mode > MIXED_WAVE) mode = IDLE;
+        if (mode != demo_active && sent == FRAME_SIZE) {
+            while (!(USART1->SR & USART_SR_TC)) {}
+            switch_mode(mode);
+            next = ticks;
+            phase = 0;
+        }
+        mode = demo_active;
+        if (mode == IDLE || mode == SWD) {
+            /* Keep the debug bus awake for continuous SWD access. */
+            continue;
+        }
         uint8_t tail = rx_tail;
         if (tail != rx_head) {
             __DMB();
@@ -136,9 +203,15 @@ void stress_run(void)
                 echo_tail = (echo_tail + 1) % ECHO_SIZE;
                 --echo_count;
                 ++stress_stats[ST_ECHO_STARTED];
-            } else if ((int32_t)(HAL_GetTick() - next) >= 0) {
-                next = HAL_GetTick() + PERIOD_MS;
-                frame(2, stress_stats[ST_UP_FRAMES]++);
+            } else if ((int32_t)(ticks - next) >= 0) {
+                bool wave = mode == WAVE || mode == MIXED_WAVE;
+                frame(wave ? 4 : 2, stress_stats[ST_UP_FRAMES]++);
+                /* 33, 33, 34 ms avoids accumulating drift at 30 Hz. */
+                next += wave ? 33U : PERIOD_MS;
+                if (wave && ++phase == 3) {
+                    ++next;
+                    phase = 0;
+                }
             }
         }
         if (sent < FRAME_SIZE && (USART1->SR & USART_SR_TXE)) USART1->DR = outgoing[sent++];
