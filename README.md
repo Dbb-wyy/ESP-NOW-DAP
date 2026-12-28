@@ -1,6 +1,6 @@
 # ESP-NOW-DAP
 
-**中文** | **[English](#english)** · [V2 联调](docs/bringup-v2.md) · [无线协议](docs/wireless-v2.md) · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [实测报告](docs/firmware-audit.md)
+**中文** | **[English](#english)** · [V2 联调](docs/bringup-v2.md) · [无线协议](docs/wireless-v2.md) · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [V1 排查](docs/firmware-audit.md) · [V2 实测](docs/v2-4m-results.md)
 
 ---
 
@@ -79,7 +79,7 @@ idf.py -B build_wired -D SDKCONFIG=sdkconfig.wired \
 | `slave_c6` | ESP32-C6 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 | `slave_c3` | ESP32-C3 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 
-下述性能与上板记录属于第一代。V2 尚待实测。
+下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
 
 ## 来源与致谢
 
@@ -175,7 +175,7 @@ idf.py -p /dev/ttyACMx monitor
 
 ### 无线性能
 
-下述性能与上板记录属于第一代。V2 尚待实测。
+下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
 
 **SWD 烧录吞吐（实测，2026-11-05）**：S3 主机（CMSIS-DAP）经 ESP-NOW 无线连接到 C6 从机，从机 SWD 接 STM32F103C8（目标 flash 64 KiB）。
 
@@ -321,7 +321,7 @@ Both wireless roles require the CMSIS-DAP SWD debug interface; the role default 
 | `slave_c6` | ESP32-C6 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 | `slave_c3` | ESP32-C3 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 
-Hardware results below refer to V1. V2 awaits hardware testing.
+The historical figures below cover V1. [V2 measurements](docs/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
 
 ## Origin and credits
 
@@ -417,7 +417,7 @@ Build instructions are in [Roles and target chips](#roles-and-target-chips); the
 
 ### Wireless performance
 
-Hardware results below refer to V1. V2 awaits hardware testing.
+The historical figures below cover V1. [V2 measurements](docs/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
 
 **SWD flashing throughput (measured 2026-11-05)**: an S3 host (CMSIS-DAP) paired with a C6 slave over ESP-NOW, the slave driving an STM32F103C8 (64 KiB flash) through SWD.
 
