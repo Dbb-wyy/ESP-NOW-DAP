@@ -28,7 +28,8 @@ static int64_t now;
 static int blocked, reject, arms, submits, calls, stalls;
 static bool halted[256], reset_during_exchange, queued;
 static uint8_t *dma, *out, *slot;
-static size_t job_size, response_len = 2;
+static size_t job_size, response_len = 2, expected_len;
+static const uint8_t *expected_request;
 static void (*deferred)(void *);
 static void *token;
 static jmp_buf wait;
@@ -60,8 +61,14 @@ static bool usbd_open_edpt_pair(int p, const uint8_t *d, int count, int type,
     *i = IN;
     return true;
 }
-#define usbd_edpt_busy(port, ep) (blocked == (ep))
+#define usbd_edpt_busy(port, ep) (blocked == (ep) || ((ep) == OUT ? out != NULL : dma != NULL))
 #define usbd_edpt_stalled(port, ep) halted[(ep)]
+static size_t in_size(void) {
+#ifdef CONFIG_WLINK_DAP_128
+    if (response_len == 64) return 65;
+#endif
+    return response_len;
+}
 static bool usbd_edpt_xfer(int p, int ep, uint8_t *buf, size_t n) {
     assert(p == 0 && !halted[ep] && ep != blocked);
     if (reject == ep) return false;
@@ -70,17 +77,22 @@ static bool usbd_edpt_xfer(int p, int ep, uint8_t *buf, size_t n) {
         out = buf;
         ++arms;
     } else {
-        assert(!out && !dma && ep == IN && n == response_len);
+        assert(!out && !dma && ep == IN && n == in_size());
+        if (n > response_len) assert(buf[response_len] == 0);
         dma = buf;
         ++submits;
     }
     return true;
 }
 static void usbd_edpt_stall(int p, int ep) {
-    assert(!p && ep == IN);
+    assert(!p && (ep == IN || ep == OUT));
     halted[ep] = true;
-    dma = NULL;
-    ++stalls;
+    if (ep == OUT) {
+        out = NULL;
+    } else {
+        dma = NULL;
+        ++stalls;
+    }
 }
 static void usbd_edpt_clear_stall(int p, int ep) { assert(!p); halted[ep] = false; }
 static void usbd_defer_func(void (*fn)(void *), void *arg, bool isr) {
@@ -100,14 +112,18 @@ static void mount(void) {
     reset();
     assert(usb_dap_open(0, (uint8_t[]){0}, 2));
 }
-static void request(uint8_t cmd, uint32_t len, int result) {
+static void packet(const uint8_t *data, uint32_t len, int result) {
     assert(out);
-    *out = cmd;
+    if (len && len <= 64) memcpy(out, data, len);
     out = NULL;
     assert(eub_vendord_xfer_cb(0, OUT, result, len));
 }
+static void request(uint8_t cmd, uint32_t len, int result) {
+    packet((uint8_t[64]){cmd}, len, result);
+}
 static size_t exchange(const uint8_t *req, size_t n, uint8_t *buf, uint32_t gen) {
-    assert(!out && !dma && n && n <= 64 && usb_device_vendor_current(gen));
+    assert(!out && !dma && n && n <= USB_DAP_PACKET_SIZE && usb_device_vendor_current(gen));
+    if (expected_len) assert(n == expected_len && !memcmp(req, expected_request, n));
     ++calls;
     if (reset_during_exchange) {
         mount();
@@ -134,7 +150,7 @@ static void deliver(void) {
 static void finish(void) {
     assert(dma);
     dma = NULL;
-    assert(eub_vendord_xfer_cb(0, IN, 0, response_len));
+    assert(eub_vendord_xfer_cb(0, IN, 0, in_size()));
     assert(out);
 }
 static void recover(void) {
@@ -142,6 +158,106 @@ static void recover(void) {
     halted[IN] = false;
     usb_dap_halt_changed(IN, false);
 }
+#ifdef CONFIG_WLINK_DAP_128
+static void recover_partial(void) {
+    assert(halted[OUT] && halted[IN] && !dma && !out);
+    usbd_edpt_clear_stall(0, IN);
+    usb_dap_halt_changed(IN, false);
+    assert(!out);
+    usbd_edpt_clear_stall(0, OUT);
+    usb_dap_halt_changed(OUT, false);
+    assert(out);
+}
+static void complete_request(const uint8_t *data, size_t len, size_t reply_len) {
+    int before = calls;
+    expected_request = data;
+    expected_len = len;
+    response_len = reply_len;
+    packet(data, len > 64 ? 64 : len, 0);
+    if (len > 64) {
+        assert(out && calls == before);
+        worker(); deliver();
+        assert(out && calls == before);
+        packet(data + 64, len - 64, 0);
+    }
+    assert(!out);
+    worker(); deliver();
+    assert(calls == before + 1 && dma[0] == data[0]);
+    finish();
+    expected_len = 0;
+}
+static size_t make_transfer(uint8_t *req, unsigned writes, unsigned reads) {
+    req[0] = 0x05;
+    req[1] = 0;
+    req[2] = writes + reads;
+    size_t used = 3;
+    for (unsigned i = 0; i < writes; ++i) {
+        req[used++] = 0;
+        for (unsigned j = 0; j < 4; ++j) req[used++] = i + j;
+    }
+    for (unsigned i = 0; i < reads; ++i) req[used++] = 0x02;
+    return used;
+}
+static void test_split(void) {
+    uint8_t req[128];
+    complete_request(req, make_transfer(req, 12, 0), 63);
+    complete_request(req, make_transfer(req, 12, 1), 64);
+    complete_request(req, make_transfer(req, 12, 2), 65);
+    complete_request(req, make_transfer(req, 24, 4), 127);
+    complete_request(req, make_transfer(req, 25, 0), 128);
+
+    uint8_t block[69] = {0x06, 0, 16};
+    for (unsigned i = 5; i < sizeof(block); ++i) block[i] = i;
+    complete_request(block, sizeof(block), 4);
+    complete_request((uint8_t[]){0x06, 0, 15, 0, 0x02}, 5, 64);
+    complete_request((uint8_t[]){0x06, 0, 31, 0, 0x02}, 5, 128);
+
+    /* The eighth sequence's control byte is the first byte of packet two. */
+    uint8_t sequence[65] = {0x1d, 8};
+    sequence[56] = 48;
+    sequence[63] = 0x88;
+    complete_request(sequence, 64, 3);
+    sequence[56] = 56;
+    sequence[64] = 0x88;
+    complete_request(sequence, 65, 3);
+
+    int before = calls;
+    reject = OUT;
+    packet(block, 64, 0);
+    assert(!out && calls == before);
+    reject = 0;
+    worker(); deliver();
+    assert(out && calls == before);
+    now += DAP_OUT_TIMEOUT_US;
+    usb_dap_complete(token);
+    assert(!eub_vendord_xfer_cb(0, OUT, 0, 5));
+    recover_partial();
+
+    packet(block, 64, 0);
+    packet(block + 64, 4, 0);
+    recover_partial();
+    packet(block, 64, 0);
+    packet(block + 64, 0, 0);
+    recover_partial();
+    packet(block, 64, 0);
+    packet(block + 64, 5, 1);
+    recover_partial();
+    packet(block, 64, 0);
+    now += DAP_OUT_TIMEOUT_US;
+    packet(block + 64, 5, 0);
+    recover_partial();
+
+    packet(block, 64, 0);
+    usb_dap_halt_changed(IN, false);
+    recover_partial();
+    packet(block, 64, 0);
+    worker();
+    mount();
+    deliver();
+    assert(out && !dma && !halted[IN] && !halted[OUT] && calls == before);
+    complete_request(block, sizeof(block), 4);
+}
+#endif
 int main(void) {
     eub_vendord_init();
     blocked = OUT;
@@ -174,7 +290,7 @@ int main(void) {
     request(4, 2, 0);
     assert(!queued && calls == 2 && submits == 1);
     recover();
-    response_len = 65;
+    response_len = USB_DAP_PACKET_SIZE + 1;
     request(5, 1, 0);
     worker(); deliver(); recover();
 
@@ -242,6 +358,9 @@ int main(void) {
     assert(!dma && out && !halted[IN]);
     request(9, 1, 0);
     worker(); deliver(); finish();
+#ifdef CONFIG_WLINK_DAP_128
+    test_split();
+#endif
 }
 """
 
@@ -255,11 +374,12 @@ def test_usb_host():
         source = folder / "test.c"
         source.write_text(TEST)
         binary = folder / "test"
-        subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-no-pie", "-g",
-                        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                        "-I", tmp, "-I.", "-Iinclude", str(source), "-o", str(binary)],
-                       cwd=USB, check=True)
-        subprocess.run([str(binary)], timeout=3, check=True)
+        for defines in ([], ["-DCONFIG_WLINK_DAP_128=1"]):
+            subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-no-pie", "-g",
+                            "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                            *defines, "-I", tmp, "-I.", "-Iinclude",
+                            str(source), "-o", str(binary)], cwd=USB, check=True)
+            subprocess.run([str(binary)], timeout=3, check=True)
 
 
 if __name__ == "__main__":

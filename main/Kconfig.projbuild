@@ -317,6 +317,14 @@ menu "END-config"
                 bool "54 Mbps (802.11g, shortest airtime, loses frames on this link)"
         endchoice
 
+        config WLINK_DAP_128
+            bool "Use 128-byte logical wireless CMSIS-DAP packets"
+            depends on BRIDGE_ROLE_WIRELESS_HOST || BRIDGE_ROLE_WIRELESS_SLAVE
+            default y
+            help
+                Enable on both boards for wire v5. Disable on both for the
+                64-byte wire v4 reference. USB full-speed bulk MPS stays 64.
+
         config WLINK_ADAPTIVE
             bool "Adapt the unicast rate to MAC delivery feedback"
             default y

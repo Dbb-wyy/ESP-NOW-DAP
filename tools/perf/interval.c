@@ -56,12 +56,13 @@ int main(int argc, char **argv)
     char *end;
     long count = argc >= 3 ? strtol(argv[2], &end, 10) : 0;
     if ((argc != 4 && argc != 5) || strlen(argv[1]) != 12 || count < 1 || count > 100000 ||
-        *end || (strcmp(argv[3],"v1") && strcmp(argv[3],"v2")) ||
+        *end || (strcmp(argv[3],"v1") && strcmp(argv[3],"v2") && strcmp(argv[3],"v2-128")) ||
         (argc == 5 && strcmp(argv[4], "--continuous"))) {
-        fprintf(stderr, "usage: %s USB_SERIAL COUNT v1|v2 [--continuous]\n", argv[0]);
+        fprintf(stderr, "usage: %s USB_SERIAL COUNT v1|v2|v2-128 [--continuous]\n", argv[0]);
         return 2;
     }
-    const unsigned packets = !strcmp(argv[3], "v2") ? 1 : 8;
+    const unsigned packets = !strcmp(argv[3], "v1") ? 8 : 1;
+    const unsigned capacity = !strcmp(argv[3], "v2-128") ? 128 : 64;
     libusb_context *ctx = NULL;
     if (libusb_init(&ctx)) return 3;
     libusb_device_handle *h = probe(ctx, argv[1]);
@@ -92,7 +93,7 @@ int main(int argc, char **argv)
         int64_t t3 = us();
         int ok = !err && transferred == ((i%2) ? 3 : 4) && !reply[0] &&
             ((i%2) ? (reply[1] == 1 && reply[2] == packets) :
-                     (reply[1] == 2 && reply[2] == 64 && !reply[3]));
+                     (reply[1] == 2 && reply[2] == capacity && !reply[3]));
         int unavailable = !err && transferred == 2 && !reply[0] && !reply[1];
         printf("%ld,%02x,%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%s\n",
                i+1, cmd[1], t1-t0, t2-t1, t3-t2, t3-t1,

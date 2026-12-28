@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "sdkconfig.h"
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,8 +17,11 @@
 // Typical vales are 64 for Full-speed USB HID or WinUSB,
 // 1024 for High-speed USB HID and 512 for High-speed USB WinUSB.
 // In case of SWD, the value needs to be the same as DAP_PACKET_SIZE in DAP_config.h
+#ifdef CONFIG_WLINK_DAP_128
+#define DEBUG_PROBE_PACKET_SIZE 128
+#else
 #define DEBUG_PROBE_PACKET_SIZE 64
-_Static_assert(DEBUG_PROBE_PACKET_SIZE == 64, "must match the USB bulk endpoint size");
+#endif
 
 /**
  * @brief Initialize the debug probe subsystem

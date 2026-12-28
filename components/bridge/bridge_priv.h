@@ -47,8 +47,9 @@
 /* The roles that talk over ESP-NOW. */
 #define BRIDGE_WIRELESS (BRIDGE_ROLE_ID != BRIDGE_ROLE_WIRED_ID)
 
-/* Maximum DAP packet on the wire, matches DAP_PACKET_SIZE / EUB_VENDORD_EPSIZE. */
-#define BRIDGE_SWD_PKT_SIZE 64
+/* Logical CMSIS-DAP capacity, independent of the physical USB MPS. */
+#include "debug_probe.h"
+#define BRIDGE_SWD_PKT_SIZE DEBUG_PROBE_PACKET_SIZE
 
 /* Depth of the slave SWD request queue. */
 #define BRIDGE_SWD_REQ_QUEUE_DEPTH 8

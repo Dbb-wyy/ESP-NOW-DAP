@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
+#include "debug_probe.h"
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
@@ -8,7 +9,7 @@
 /* The single execution owner advances the high-water mark before executing. */
 typedef struct {
     uint32_t generation, id;
-    uint8_t request[64], response[64];
+    uint8_t request[DEBUG_PROBE_PACKET_SIZE], response[DEBUG_PROBE_PACKET_SIZE];
     size_t request_len, response_len;
 } dap_cache_t;
 typedef enum { DAP_REJECT, DAP_RUN, DAP_REPLAY } dap_action_t;
@@ -84,7 +85,7 @@ static inline size_t dap_link_error(uint8_t op, uint8_t *out)
 
 static inline bool dap_reply_valid(const uint8_t *req, size_t len, const uint8_t *p, size_t n)
 {
-    if (!len || !n || n > 64) return false;
+    if (!len || !n || n > DEBUG_PROBE_PACKET_SIZE) return false;
     if (p[0] == 0xff) return n == 1;
     if (p[0] != req[0] || n < 2) return false;
     switch (p[0]) {

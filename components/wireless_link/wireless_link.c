@@ -561,8 +561,8 @@ esp_err_t wlink_init(wlink_role_t identity)
     if (xTaskCreate(uart_worker, "link_uart", 4096, NULL, 4, NULL) != pdPASS ||
         xTaskCreate(serial_sender, "link_tx", 4096, NULL, 3, &serial_task) != pdPASS ||
         xTaskCreate(link_worker, "wlink", 5120, NULL, 8, NULL) != pdPASS) return ESP_ERR_NO_MEM;
-    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d (wire v4)",
-             role == WLINK_ROLE_HOST ? "HOST" : "SLAVE", MAC2STR(own), CONFIG_WLINK_CHANNEL);
+    ESP_LOGI(TAG, "Link up as %s, mac " MACSTR ", channel %d (wire v%d, DAP %d B)",
+             role == WLINK_ROLE_HOST ? "HOST" : "SLAVE", MAC2STR(own), CONFIG_WLINK_CHANNEL, WL_VERSION, WL_DAP_LIMIT);
     return ESP_OK;
 }
 #endif

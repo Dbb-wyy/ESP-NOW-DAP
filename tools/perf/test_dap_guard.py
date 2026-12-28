@@ -97,7 +97,7 @@ TEST = r"""
 #include "DAP.h"
 #include "debug_probe.h"
 unsigned actions, live, fail_at, attempts, buffers, tasks;
-static uint8_t reply[64];
+static uint8_t reply[DAP_PACKET_SIZE];
 uint8_t SWD_Transfer(uint32_t request, uint32_t *data) {
     ++actions;
     if (data && (request & DAP_TRANSFER_RnW)) *data = 0;
@@ -155,7 +155,7 @@ int main(void) {
     CHECK(3, 0, 0xfe);
     assert(reply[2] == 1);
     CHECK(4, 0, 0xff);
-    assert(reply[2] == 64 && !reply[3]);
+    assert(reply[2] == DAP_PACKET_SIZE && !reply[3]);
     CHECK(2, 9, 0, 0);
     CHECK(2, 3);
     for (fail_at = 3; fail_at; --fail_at) {
@@ -190,7 +190,13 @@ int main(void) {
     reject((uint8_t[5]){6, 0, 255, 255, 0}, 5, 64);
     reject((uint8_t[10]){0x1d, 8, 128, 128, 128, 128, 128, 128, 128, 128}, 10, 64);
     reject((uint8_t[3]){0x7f, 1, 3}, 3, 64);
-    reject((uint8_t[65]){3}, 65, 64);
+    reject((uint8_t[DAP_PACKET_SIZE + 1]){3}, DAP_PACKET_SIZE + 1, sizeof reply);
+#if DAP_PACKET_SIZE == 128
+    CHECK(128, 6, 0, 31, 0, 3);
+    check((uint8_t[125]){6, 0, 30, 0, 1}, 125, 4);
+    check((uint8_t[128]){5, 0, 25}, 128, 3);
+    reject((uint8_t[5]){6, 0, 32, 0, 3}, 5, 128);
+#endif
     assert(debug_probe_swd_execute((uint8_t[64]){3}, 64, reply, 64) == 2);
     assert(!live);
     before = actions;
@@ -200,7 +206,7 @@ int main(void) {
 """
 
 
-def test_guard():
+def test_guard(large=False):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         for name in ("sdkconfig.h", "esp_timer.h", "esp_err.h", "esp_log.h",
@@ -213,7 +219,7 @@ def test_guard():
         (folder / "stubs.h").write_text(STUBS)
         (folder / "test.c").write_text(TEST)
         binary = folder / "test"
-        subprocess.run(["cc", "-std=c11", "-Werror", "-no-pie", "-g",
+        subprocess.run(["cc", *(["-DCONFIG_WLINK_DAP_128=1"] if large else []), "-std=c11", "-Werror", "-no-pie", "-g",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", tmp, "-I.", "-Iinclude", "-IDAP/Config", "-IDAP/Include",
                         "-include", str(folder / "stubs.h"), "DAP/Source/DAP.c",
@@ -224,4 +230,5 @@ def test_guard():
 
 if __name__ == "__main__":
     test_guard()
+    test_guard(True)
     print("PASS CMSIS-DAP packet bounds and SWD GPIO lifecycle")

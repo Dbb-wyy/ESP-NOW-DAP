@@ -7,7 +7,12 @@
 
 enum {
     WL_HELLO = 0, WL_PING, WL_PONG, WL_SERIAL, WL_CONTROL, WL_DAP, WL_SERIAL_ACK,
-    WL_VERSION = 4, WL_RESUME = 0x80,
+#ifdef CONFIG_WLINK_DAP_128
+    WL_VERSION = 5, WL_DAP_LIMIT = 128,
+#else
+    WL_VERSION = 4, WL_DAP_LIMIT = 64,
+#endif
+    WL_RESUME = 0x80,
     WL_HEADER = 28, WL_MTU = 250, WL_PAYLOAD = WL_MTU - WL_HEADER,
     WL_HOST = 1, WL_SLAVE = 2
 };
@@ -32,7 +37,7 @@ static inline bool wl_valid(const wl_header_t *h)
         return h->role == WL_HOST && (((h->sub & ~WL_RESUME) == 0 && h->size == 4) ||
                                       ((h->sub & ~WL_RESUME) == 1 && h->size == 2));
     case WL_SERIAL_ACK: return !h->size;
-    case WL_DAP: return h->size > 0 && h->size <= 64;
+    case WL_DAP: return h->size > 0 && h->size <= WL_DAP_LIMIT;
     default: return false;
     }
 }
