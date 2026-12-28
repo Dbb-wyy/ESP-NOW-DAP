@@ -1,6 +1,6 @@
 # ESP-NOW-DAP
 
-**中文** | **[English](#english)** · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [实测报告](docs/firmware-audit.md)
+**中文** | **[English](#english)** · [V2 联调](docs/bringup-v2.md) · [无线协议](docs/wireless-v2.md) · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [实测报告](docs/firmware-audit.md)
 
 ---
 
@@ -14,7 +14,7 @@ ESP-NOW-DAP 是一个基于 [ESP-IDF](https://github.com/espressif/esp-idf) 的�
 - **无线主机（host）**：插在 PC 上的 ESP32-S3，把 USB CDC 串口与 CMSIS-DAP 数据通过 ESP-NOW 转发给从机。
 - **无线从机（slave）**：放在目标旁边，只接目标板的串口、SWD（SWCLK/SWDIO）与 BOOT/RST，**完全不使用自己的 USB 口**，因此 ESP32-C6 / ESP32-C3 这类无 USB-OTG 的芯片也能当从机。
 
-无线模式下不需要按键、绑定或配对流程，两块板上电后自动发现；`esptool`、`idf.py monitor`、OpenOCD 的用法与有线模式完全一样——CDC 的 line coding 与 DTR/RTS 复位时序都会隧道到从机，目标可以在 PC 侧不做任何改动的情况下被烧录和调试。
+V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup-v2.md)。
 
 本项目派生自 Espressif 的 [ESP USB Bridge](https://github.com/espressif/esp-usb-bridge)（EUB），详见[来源与致谢](#来源与致谢)。上游自带的「大容量存储 / UF2 拖拽烧录」链路已在本仓库的重构中删除，现在只保留串口桥、SWD 桥与无线桥三件事。
 
@@ -79,7 +79,7 @@ idf.py -B build_wired -D SDKCONFIG=sdkconfig.wired \
 | `slave_c6` | ESP32-C6 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 | `slave_c3` | ESP32-C3 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 
-截至 2026-11，以上五种组合均已在 ESP-IDF v6.0.2 下从零构建通过；ESP32-S3 主机与 ESP32-C3 / ESP32-C6 从机已上板验证串口日志、ESP-NOW 配对与启动流程。SWD 烧录吞吐已实测（见[无线性能](#无线性能)）；距离、穿墙与串口吞吐仍待测。
+下述性能与上板记录属于第一代。V2 尚待实测。
 
 ## 来源与致谢
 
@@ -159,7 +159,7 @@ openocd -s tcl -f interface/cmsis-dap.cfg -f target/<target.cfg>.cfg -c 'adapter
 
 - **无线主机**插在 PC 上。它的 USB CDC 口与 CMSIS-DAP bulk 接口会被转发到链路上。
 - **无线从机**与目标的串口、SWD（SWCLK/SWDIO）以及 BOOT/RST 引脚相连。它完全不使用自己的 USB 口，因此 ESP32-C6 / ESP32-C3 这类没有 USB-OTG 的芯片也能胜任。
-- 两块板子会自动配对，并且必须设置成相同的 `END-config -> Wireless link -> Wi-Fi channel`（默认 1）。不需要按键或绑定流程。
+V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup-v2.md)。
 
 `esptool`、`idf.py monitor` 与 OpenOCD 的用法和 wired 模式完全一样：CDC 的 line coding 与 DTR/RTS 复位时序都会被隧道到从机，因此目标可以在 PC 侧不做任何改动的情况下被烧录和调试。
 
@@ -175,7 +175,7 @@ idf.py -p /dev/ttyACMx monitor
 
 ### 无线性能
 
-目前只试过主机放「电梯口」、从机放「实验室」，能正常烧录。（乐）距离上限、穿墙能力和串口吞吐仍待测。
+下述性能与上板记录属于第一代。V2 尚待实测。
 
 **SWD 烧录吞吐（实测，2026-11-05）**：S3 主机（CMSIS-DAP）经 ESP-NOW 无线连接到 C6 从机，从机 SWD 接 STM32F103C8（目标 flash 64 KiB）。
 
@@ -256,7 +256,7 @@ ESP-NOW-DAP is an [ESP-IDF](https://github.com/espressif/esp-idf) project that "
 - **Wireless host**: an ESP32-S3 next to the PC forwards its USB CDC serial port and CMSIS-DAP traffic to the slave over ESP-NOW.
 - **Wireless slave**: a board next to the target, wired only to the target's UART, SWD (SWCLK/SWDIO) and BOOT/RST pins. It does not use its own USB port at all, so chips without USB-OTG such as the ESP32-C6 / ESP32-C3 can serve as slaves.
 
-There is no button, binding or pairing procedure in the wireless roles: the two boards discover each other automatically. `esptool`, `idf.py monitor` and OpenOCD are used exactly as in wired mode — the CDC line coding and the DTR/RTS reset sequence are tunneled to the slave, so the target can be flashed and debugged without changing anything on the PC side.
+V2 requires both roles to share local pairing material and the radio channel. Build them in one worktree and upgrade together.
 
 This project is derived from Espressif's [ESP USB Bridge](https://github.com/espressif/esp-usb-bridge) (EUB); see [Origin and credits](#origin-and-credits). The upstream "mass storage / UF2 drag-and-drop flashing" chain has been removed in this repository's refactor; only the serial bridge, the SWD bridge and the wireless bridge remain.
 
@@ -321,7 +321,7 @@ Both wireless roles require the CMSIS-DAP SWD debug interface; the role default 
 | `slave_c6` | ESP32-C6 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 | `slave_c3` | ESP32-C3 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 
-As of 2026-11 all five combinations build from scratch on ESP-IDF v6.0.2, and an ESP32-S3 host paired with an ESP32-C3 / ESP32-C6 slave has been verified on hardware (boot log, ESP-NOW pairing, startup sequence). SWD flashing throughput has been measured — see [Wireless performance](#wireless-performance); range, wall penetration and serial throughput are still unmeasured.
+Hardware results below refer to V1. V2 awaits hardware testing.
 
 ## Origin and credits
 
@@ -401,7 +401,7 @@ Two boards running this firmware can bridge the **same** serial and SWD traffic 
 
 - The **wireless host** plugs into the PC. Its USB CDC port and its CMSIS-DAP bulk interface are forwarded over the link.
 - The **wireless slave** is wired to the target's UART, SWD (SWCLK/SWDIO) and BOOT/RST pins. It does not use its USB port at all, which is why chips without USB-OTG such as the ESP32-C6 / ESP32-C3 can serve as slaves.
-- The two boards pair automatically and must be set to the same `END-config -> Wireless link -> Wi-Fi channel` (default 1). No button or binding procedure is involved.
+V2 requires both roles to share local pairing material and the radio channel. Build them in one worktree and upgrade together.
 
 `esptool`, `idf.py monitor` and OpenOCD are used exactly as in wired mode: the CDC line coding and the DTR/RTS reset sequence are tunneled to the slave, so the target can be flashed and debugged without changing anything on the PC side.
 
@@ -417,7 +417,7 @@ Build instructions are in [Roles and target chips](#roles-and-target-chips); the
 
 ### Wireless performance
 
-So far we've only tried the host at the "elevator entrance" and the slave in the "lab", and flashing works. (heh) Range, wall penetration and serial throughput are still unmeasured.
+Hardware results below refer to V1. V2 awaits hardware testing.
 
 **SWD flashing throughput (measured 2026-11-05)**: an S3 host (CMSIS-DAP) paired with a C6 slave over ESP-NOW, the slave driving an STM32F103C8 (64 KiB flash) through SWD.
 

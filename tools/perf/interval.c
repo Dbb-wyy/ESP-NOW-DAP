@@ -93,18 +93,21 @@ int main(int argc, char **argv)
         int ok = !err && transferred == ((i%2) ? 3 : 4) && !reply[0] &&
             ((i%2) ? (reply[1] == 1 && reply[2] == packets) :
                      (reply[1] == 2 && reply[2] == 64 && !reply[3]));
+        int unavailable = !err && transferred == 2 && !reply[0] && !reply[1];
         printf("%ld,%02x,%" PRId64 ",%" PRId64 ",%" PRId64 ",%" PRId64 ",%s\n",
                i+1, cmd[1], t1-t0, t2-t1, t3-t2, t3-t1,
-               ok ? "OK" : err ? libusb_error_name(err) : "MISMATCH");
+               ok ? "OK" : unavailable ? "NO_INFO" : err ? libusb_error_name(err) : "MISMATCH");
         fflush(stdout);
         if (ok) {
             successes++;
             run = 0;
         } else {
             if (++run > worst) worst = run;
-            if (err != LIBUSB_ERROR_PIPE) break;
-            err = libusb_clear_halt(h, 0x83);
-            if (err) { fprintf(stderr, "clear halt: %s\n", libusb_error_name(err)); break; }
+            if (!unavailable) {
+                if (err != LIBUSB_ERROR_PIPE) break;
+                err = libusb_clear_halt(h, 0x83);
+                if (err) { fprintf(stderr, "clear halt: %s\n", libusb_error_name(err)); break; }
+            }
         }
         if (argc == 4 && i+1 < count) {
             struct timespec delay = {.tv_nsec = ok ? 400000000 : 200000000};

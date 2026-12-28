@@ -59,14 +59,16 @@ size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint3
     if (esp_timer_get_time() - last_end > 1000000)
         bridge_swd_profile_report(&profile, "host");
 #endif
-    if (!len || len > BRIDGE_SWD_PKT_SIZE || last_id == UINT32_MAX) return 0;
+    if (!len || len > BRIDGE_SWD_PKT_SIZE) return 0;
+    const wlink_guard_t guard = {usb_device_vendor_current, usb_generation};
+    if (last_id == UINT32_MAX) return dap_link_error(req[0], out);
     const int64_t start = esp_timer_get_time();
     const int64_t deadline = start + 1500000;
     while (!wlink_peer_ready()) {
         if (!usb_device_vendor_current(usb_generation) ||
             esp_timer_get_time() - start >= 1000LL * CONFIG_WLINK_PEER_WAIT_MS) {
             wlink_report_transaction(false, 0, esp_timer_get_time() - start);
-            return 0;
+            return usb_device_vendor_current(usb_generation) ? dap_link_error(req[0], out) : 0;
         }
         vTaskDelay(1);
     }
@@ -84,7 +86,7 @@ size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint3
         attempts++;
         const int64_t sent = esp_timer_get_time();
         BRIDGE_SWD_PKT_LOG("DAP send id=%" PRIu32 " attempt=%u", ticket.id, attempts);
-        esp_err_t err = wlink_send_dap(ticket, req, len);
+        esp_err_t err = wlink_send_dap(ticket, req, len, &guard);
         if (err != ESP_OK) {
             vTaskDelay(1);
             continue;
@@ -99,8 +101,8 @@ size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint3
             if (!xQueueReceive(replies, &msg, ticks)) continue;
             if (msg.ticket.id != ticket.id || msg.ticket.generation != ticket.generation ||
                 !dap_reply_valid(req, len, msg.data, msg.size)) continue;
-            if (ticket.generation != wlink_generation() || !usb_device_vendor_current(usb_generation))
-                return 0;
+            if (!usb_device_vendor_current(usb_generation)) return 0;
+            if (ticket.generation != wlink_generation()) break;
             int64_t now = esp_timer_get_time();
 #if BRIDGE_SWD_PROFILE
             last_end = now;
@@ -118,7 +120,7 @@ size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint3
     }
     wlink_report_transaction(false, attempts, esp_timer_get_time() - start);
     ESP_LOGW(TAG, "DAP id=%" PRIu32 " op=%02x attempts=%u result unknown", ticket.id, req[0], attempts);
-    return 0;
+    return usb_device_vendor_current(usb_generation) ? dap_link_error(req[0], out) : 0;
 }
 
 esp_err_t bridge_probe_handle_command(uint8_t cmd, uint16_t wValue,

@@ -22,7 +22,10 @@ esp_err_t wlink_register_rx(wlink_channel_t channel, wlink_rx_cb_t cb);
 uint32_t wlink_generation(void);
 bool wlink_peer_ready(void);
 bool wlink_link_up(void);
-esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *payload, size_t len);
+/* Called synchronously, immediately before handing a frame to Wi-Fi. */
+typedef struct { bool (*current)(uint32_t); uint32_t token; } wlink_guard_t;
+esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *payload, size_t len,
+                         const wlink_guard_t *guard);
 esp_err_t wlink_send_serial(wlink_channel_t channel, uint8_t sub, const void *data, size_t len);
 void wlink_report_transaction(bool success, unsigned attempts, int64_t elapsed_us);
 #ifdef __cplusplus

@@ -1,3 +1,5 @@
+> 第一代历史资料。当前实验分支见 [V2 协议](wireless-v2.md)和[上板验证](bringup-v2.md)。
+
 # Architecture of the ESP-NOW_DAP bridge
 
 This document describes the component architecture of the ESP-NOW_DAP bridge as it stands in

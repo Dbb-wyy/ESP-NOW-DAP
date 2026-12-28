@@ -1,6 +1,6 @@
 # 无线调试器第二代固件重构方案
 
-2026-12-28 · 设计草案 · 面向 S3 USB 主机与 C6/S3/C3 无线从机。仓库准备进入 M0，第二代协议尚未实现。本轮未改变固件行为、重编译或操作设备。
+2026-12-28 · 设计草案 · 面向 S3 USB 主机与 C6/S3/C3 无线从机。以下保留初始提案和阶段目标。当前实现以[28 字节帧头和单笔协议](wireless-v2.md)及[联调步骤](bringup-v2.md)为准。
 
 ## 进度与目录
 
@@ -9,7 +9,7 @@
 | 原主线 | `main` · `7f9ff3c` | 保留原提交。旧标签 `pre-dap-128` 不包含当时工作区的改动 |
 | 硬件对照 | `/home/dbb/Workspace/ESP32/ESP-NOW_DAP` · `codex/baseline-24m` | 源码快照 `6f6ec67` · 标签 `baseline-s3-c6-24m-20261228`。文档和回放测试独立于源码快照 |
 | 原始镜像 | 原目录下 `perf_out/baselines/baseline-s3-c6-24m-20261228/` | 本机归档，含 94 项 SHA-256 清单。新旧 S3 对照使用归档镜像。构建目录日后可能被覆盖 |
-| 第二代实验 | `/home/dbb/.codex/worktrees/transport-v2/ESP-NOW_DAP` · `codex/transport-v2` | 从基线和审计资料起步，独立构建目录。尚待 M1 测量工具、M2 正确性修复及 M3 新协议 |
+| 第二代实验 | `/home/dbb/.codex/worktrees/transport-v2/ESP-NOW_DAP` · `codex/transport-v2` | 从基线和审计资料起步，独立构建目录。M1–M4 首版，待上板验证 |
 
 注意，本机原目录 `tools/boards.json` 将尾号 `f5:54` 的 S3 标为 host，Git 中标为 slave_s3。此项没有随通用源码提交。新板先读芯片与 MAC，按明确角色和端口单独选择，避免依赖批量映射。两工作区共用硬件。
 

@@ -29,7 +29,7 @@ static uint8_t peer[6], own[6];
 static bool learned;
 static wlink_role_t role;
 static wl_session_t session;
-static atomic_uint generation, last_live;
+static atomic_uint generation, ready_generation, last_live;
 static _Atomic(wlink_rx_cb_t) handlers[WLINK_CHANNEL_COUNT];
 static SemaphoreHandle_t tx_lock, tx_idle;
 static QueueHandle_t rx_queue, uart_queue, serial_tx;
@@ -59,10 +59,14 @@ static uint32_t now_ms(void)
 }
 
 uint32_t wlink_generation(void) { return atomic_load(&generation); }
-bool wlink_peer_ready(void) { return wlink_generation() != 0; }
+bool wlink_peer_ready(void)
+{
+    unsigned ready = atomic_load(&ready_generation);
+    return ready && ready == wlink_generation();
+}
 bool wlink_link_up(void)
 {
-    uint32_t live = wlink_generation();
+    uint32_t live = atomic_load(&ready_generation);
     uint32_t stamp = atomic_load(&last_live);
     return wl_live(live, now_ms(), stamp, CONFIG_WLINK_PEER_TIMEOUT_MS);
 }
@@ -124,7 +128,8 @@ static void on_sent(const uint8_t *dest, esp_now_send_status_t status)
 /* Only one physical TX at a time, including discovery. The callback releases
  * the slot. Wait for it before changing PHY settings or starting another TX. */
 static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
-                          uint64_t destination, const void *data, size_t len)
+                          uint64_t destination, const void *data, size_t len,
+                          const wlink_guard_t *guard)
 {
     const TickType_t timeout = pdMS_TO_TICKS(30) + 1;
     if (len > WL_PAYLOAD || (len && !data)) return ESP_ERR_INVALID_ARG;
@@ -133,6 +138,7 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
     bool unicast = type != WL_HELLO;
     if (type >= WL_SERIAL) {
         if (!ticket.generation || ticket.generation != generation) goto finish;
+        if (role == WLINK_ROLE_HOST && !session.confirmed) goto finish;
         destination = session.remote;
         if (type != WL_DAP) {
             if (serial_id == UINT32_MAX) goto finish;
@@ -159,7 +165,10 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
     uint8_t buf[WL_MTU];
     wl_encode(buf, &header);
     if (len) memcpy(buf + WL_HEADER, data, len);
-    err = esp_now_send(unicast ? peer : broadcast, buf, WL_HEADER + len);
+    if (guard && !guard->current(guard->token))
+        err = ESP_ERR_INVALID_STATE;
+    else
+        err = esp_now_send(unicast ? peer : broadcast, buf, WL_HEADER + len);
     if (err != ESP_OK) xSemaphoreGive(tx_idle);
 finish:
     if (err != ESP_OK) tx_fail++;
@@ -167,9 +176,10 @@ finish:
     return err;
 }
 
-esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *data, size_t len)
+esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *data, size_t len,
+                         const wlink_guard_t *guard)
 {
-    return transmit(WL_DAP, 0, ticket, 0, data, len);
+    return transmit(WL_DAP, 0, ticket, 0, data, len, guard);
 }
 
 esp_err_t wlink_send_serial(wlink_channel_t channel, uint8_t sub, const void *data, size_t len)
@@ -200,7 +210,7 @@ static void serial_sender(void *arg)
     serial_frame_t msg;
     while (true) {
         if (!xQueueReceive(serial_tx, &msg, portMAX_DELAY)) continue;
-        if (transmit(msg.type, msg.sub, msg.ticket, 0, msg.data, msg.size) != ESP_OK)
+        if (transmit(msg.type, msg.sub, msg.ticket, 0, msg.data, msg.size, NULL) != ESP_OK)
             uart_drop++;
     }
 }
@@ -245,12 +255,14 @@ static void discover(const rx_frame_t *rx, const wl_header_t *h)
         if (add_peer(rx->src, true) != ESP_OK) return;
         memcpy(peer, rx->src, 6);
         learned = true;
+        /* Announce immediately so the remote can install its encrypted peer. */
+        transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0, NULL);
         if (apply_rate(initial_rate()) != ESP_OK) ESP_LOGW(TAG, "rate setting failed");
     }
     beacon_rssi = rx->rssi;
     session.candidate = h->sender;
     do { session.challenge = esp_random(); } while (!session.challenge);
-    transmit(WL_PING, 0, (wlink_ticket_t){0, session.challenge}, h->sender, NULL, 0);
+    transmit(WL_PING, 0, (wlink_ticket_t){0, session.challenge}, h->sender, NULL, 0, NULL);
 }
 
 static void dispatch(const rx_frame_t *rx)
@@ -270,12 +282,14 @@ static void dispatch(const rx_frame_t *rx)
         return;
     }
     if (h.type == WL_PING) {
-        transmit(WL_PONG, 0, (wlink_ticket_t){0, h.id}, h.sender, NULL, 0);
+        transmit(WL_PONG, h.sender == session.remote, (wlink_ticket_t){0, h.id},
+                 h.sender, NULL, 0, NULL);
         return;
     }
     if (h.type == WL_PONG) {
         bool changed = h.sender != session.remote;
         xSemaphoreTake(tx_lock, portMAX_DELAY);
+        bool was_ready = session.confirmed;
         bool accepted = wl_accept_pong(&session, &h);
         if (accepted) {
             rssi = rx->rssi;
@@ -284,9 +298,14 @@ static void dispatch(const rx_frame_t *rx)
                 serial_last = 0;
                 generation++;
             }
+            ready_generation = session.confirmed ? atomic_load(&generation) : 0;
         }
         xSemaphoreGive(tx_lock);
-        if (accepted && changed)
+        if (accepted && changed) {
+            /* Prompt another challenge now that we can answer with READY. */
+            transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0, NULL);
+        }
+        if (accepted && session.confirmed && (changed || !was_ready))
             ESP_LOGI(TAG, "Peer discovered: " MACSTR " v2 session=%u", MAC2STR(peer), (unsigned)generation);
         return;
     }
@@ -352,7 +371,7 @@ static void link_worker(void *arg)
     while (true) {
         uint32_t now = now_ms();
         if (now - beacon_ms >= (wlink_link_up() ? 1000u : 250u) + jitter) {
-            transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0);
+            transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0, NULL);
             beacon_ms = now;
             jitter = esp_random() % 60;
         }

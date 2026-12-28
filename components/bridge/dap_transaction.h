@@ -50,6 +50,38 @@ static inline int32_t dap_wait_us(const dap_rtt_t *r, unsigned attempt, int32_t 
     return wait > limit ? limit : wait;
 }
 
+/* A radio outage is a probe error, not a USB endpoint fault. Return no
+ * confirmed writes or data. The target may have acted before the reply was
+ * lost. No sampled pin state can be safely synthesized for SWJ_Pins. */
+static inline size_t dap_link_error(uint8_t op, uint8_t *out)
+{
+    out[0] = op;
+    out[1] = 0;
+    switch (op) {
+    case 0x00: /* Info: no information available */
+    case 0x02: /* Connect: port disabled */
+        return 2;
+    case 0x05: /* Transfer: zero confirmed, DAP_TRANSFER_ERROR */
+        out[2] = 8;
+        return 3;
+    case 0x06: /* TransferBlock */
+        out[2] = 0;
+        out[3] = 8;
+        return 4;
+    case 0x0a: /* ResetTarget: DAP_ERROR, no reset sequence confirmed */
+        out[1] = 0xff;
+        out[2] = 0;
+        return 3;
+    case 0x01: case 0x03: case 0x04: case 0x08: case 0x09:
+    case 0x11: case 0x12: case 0x13: case 0x1d:
+        out[1] = 0xff;
+        return 2;
+    default:
+        out[0] = 0xff;
+        return 1;
+    }
+}
+
 static inline bool dap_reply_valid(const uint8_t *req, size_t len, const uint8_t *p, size_t n)
 {
     if (!len || !n || n > 64) return false;

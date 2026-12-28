@@ -1,3 +1,5 @@
+> 第一代历史资料。当前实验分支见 [V2 协议](wireless-v2.md)和[上板验证](bringup-v2.md)。
+
 # Wireless Bridge: SWD debugging + serial over ESP-NOW
 
 This document describes the wireless bridge roles: a pair of ESP32-S3 boards that

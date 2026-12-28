@@ -20,12 +20,12 @@ typedef struct {
 static inline bool wl_valid(const wl_header_t *h)
 {
     if (!h->sender || !h->id || (h->role != WL_HOST && h->role != WL_SLAVE) ||
-        (h->type != WL_CONTROL && h->sub) || h->size > WL_PAYLOAD) return false;
+        (h->type != WL_CONTROL && h->type != WL_PONG && h->sub) || h->size > WL_PAYLOAD) return false;
     if (h->type == WL_HELLO) return !h->size && !h->receiver;
     if (!h->receiver) return false;
     switch (h->type) {
-    case WL_PING:
-    case WL_PONG: return !h->size;
+    case WL_PING: return !h->size;
+    case WL_PONG: return !h->size && h->sub <= 1;
     case WL_SERIAL: return h->size > 0;
     case WL_CONTROL:
         return h->role == WL_HOST && ((h->sub == 0 && h->size == 4) ||
@@ -82,11 +82,15 @@ static inline bool wl_live(uint32_t generation, uint32_t now, uint32_t stamp, ui
 typedef struct {
     uint64_t local, remote, candidate;
     uint32_t challenge;
+    bool confirmed;
 } wl_session_t;
 static inline bool wl_accept_pong(wl_session_t *s, const wl_header_t *h)
 {
     if (h->type != WL_PONG || h->receiver != s->local || !s->challenge ||
         h->id != s->challenge || h->sender != s->candidate) return false;
+    /* Even a first PONG proves the sender's boot identity, but it does
+     * not guarantee the peer has received a PONG of its own yet. */
+    s->confirmed = h->sub == 1;
     s->remote = h->sender;
     s->challenge = 0;
     return true;

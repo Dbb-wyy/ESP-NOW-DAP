@@ -82,7 +82,7 @@ static void bridge_slave_swd_task(void *arg)
 #endif
         }
         BRIDGE_SWD_PKT_LOG("DAP id=%" PRIu32 " cached=%u", t.id, action == DAP_REPLAY);
-        if (wlink_send_dap(t, cache.response, cache.response_len) != ESP_OK)
+        if (wlink_send_dap(t, cache.response, cache.response_len, NULL) != ESP_OK)
             ESP_LOGW(TAG, "response not submitted, id=%" PRIu32, t.id);
     }
 }

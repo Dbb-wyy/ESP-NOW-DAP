@@ -36,18 +36,24 @@ static void protocol(void)
     wl_header_t hello = {WL_HELLO, WL_HOST, 0, 0, h.sender, 0, 9};
     assert(wl_valid(&hello) && wl_route(&hello, host, all, slave, NULL, 9));
     assert(!wl_route(&hello, host, all, slave, NULL, 10));
-    wl_session_t s = {h.receiver, 0, h.sender, 42};
+    wl_session_t s = {h.receiver, 0, h.sender, 42, false};
     assert(!wl_data_matches(&s, &h) && !wl_accept_pong(&s, &hello));
     wl_header_t pong = {WL_PONG, WL_HOST, 0, 0, h.sender, h.receiver, 41};
     assert(!wl_accept_pong(&s, &pong));
     pong.id++;
     assert(wl_accept_pong(&s, &pong) && !wl_accept_pong(&s, &pong));
-    assert(wl_data_matches(&s, &h));
+    assert(!s.confirmed && wl_data_matches(&s, &h));
+    pong.sub = 2;
+    assert(!wl_valid(&pong));
+    pong.sub = 1;
+    s.challenge = ++pong.id;
+    assert(wl_valid(&pong) && wl_accept_pong(&s, &pong) && s.confirmed);
+    pong.sub = 0;
     assert(!wl_live(0, 200, 200, 3000) && wl_live(1, 200, 200, 3000));
     assert(!wl_live(1, 3200, 200, 3000) && wl_live(1, 2, UINT32_MAX-1, 5));
     s.challenge = ++pong.id;
     s.candidate = ++pong.sender;
-    assert(wl_accept_pong(&s, &pong) && !wl_data_matches(&s, &h));
+    assert(wl_accept_pong(&s, &pong) && !s.confirmed && !wl_data_matches(&s, &h));
     h.sender++;
     s.local++;
     assert(!wl_data_matches(&s, &h));
@@ -94,7 +100,7 @@ static void (*worker)(void *);
 static jmp_buf idle;
 static bool in_slave;
 static unsigned executions, sends, lost_req, lost_resp, copies, resets;
-static bool wrong, reboot, cancelled, wait_reply;
+static bool wrong, reboot, cancelled, wait_reply, cancel_before_tx;
 static wlink_ticket_t current;
 static uint8_t write_cmd[] = {5, 0, 1, 0, 1, 2, 3, 4}, out[64];
 static struct queue { size_t size; unsigned capacity, count; uint8_t data[8][96]; } q[2];
@@ -175,10 +181,13 @@ size_t debug_probe_swd_execute(const uint8_t *req, size_t n, uint8_t *p, size_t 
     return 3;
 }
 
-esp_err_t wlink_send_dap(wlink_ticket_t t, const uint8_t *data, size_t n)
+esp_err_t wlink_send_dap(wlink_ticket_t t, const uint8_t *data, size_t n, const wlink_guard_t *guard)
 {
     now += 500;
     if (t.generation != session) return ESP_ERR_INVALID_STATE;
+    if (cancel_before_tx) { usb++; cancel_before_tx = false; }
+    assert((guard == NULL) == in_slave);
+    if (guard && !guard->current(guard->token)) return ESP_ERR_INVALID_STATE;
     if (in_slave) {
         if (reboot) { session++; reboot = false; return ESP_OK; }
         if (cancelled) { usb++; cancelled = false; }
@@ -206,8 +215,14 @@ int main(void)
 {
     protocol();
     assert(!bridge_host_init() && !bridge_slave_init() && worker && registrations == 2);
-    assert(!exchange() && !sends && !executions);
+    assert(exchange() == 3 && !out[1] && out[2] == 8 && !sends && !executions);
+    assert(dap_link_error(0, out) == 2 && !out[0] && !out[1]);
+    assert(dap_link_error(2, out) == 2 && out[0] == 2 && !out[1]);
+    assert(dap_link_error(6, out) == 4 && !out[1] && !out[2] && out[3] == 8);
+    assert(dap_link_error(0x10, out) == 1 && out[0] == 0xff);
     session = 1;
+    cancel_before_tx = true;
+    assert(!exchange() && !sends && !executions);
     lost_req = lost_resp = 1;
     assert(exchange() == 3 && out[2] == 1 && sends == 3 && executions == 1);
     wlink_ticket_t first = current;
@@ -228,15 +243,15 @@ int main(void)
     assert(exchange() == 3 && out[2] == 2 && sends == before+1);
     wait_reply = false;
     wrong = true;
-    assert(!exchange() && executions == 304);
+    assert(exchange() == 3 && out[2] == 8 && executions == 304);
     wrong = false;
     lost_resp = 5;
-    assert(!exchange() && executions == 305 && !lost_resp);
+    assert(exchange() == 3 && out[2] == 8 && executions == 305 && !lost_resp);
     cancelled = true;
     assert(!exchange() && executions == 306);
     reboot = true;
     before = sends;
-    assert(!exchange() && executions == 307 && sends == before+1);
+    assert(exchange() == 3 && out[2] == 8 && executions == 307 && sends == before+1);
     callbacks[1](WLINK_CHANNEL_SWD, 0, first, write_cmd, sizeof(write_cmd));
     drain();
     assert(executions == 307);
