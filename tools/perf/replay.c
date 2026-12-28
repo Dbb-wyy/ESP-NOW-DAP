@@ -8,7 +8,93 @@
 #include "bridge_priv.h"
 #include "debug_probe.h"
 #include "wireless_link_priv.h"
+#include "uart_window.h"
 #include "dap_transaction.h"
+
+/* Deterministic lossy transport for the production UART window. */
+static void serial_window(void)
+{
+    uart_window_t w = {.generation = 7};
+    uart_slot_t a = {.generation = 7, .size = 32, .type = WL_SERIAL, .data = {1}};
+    uart_slot_t cmd = {.generation = 7, .size = 2, .type = WL_CONTROL, .sub = 1};
+    uint32_t now = UINT32_MAX - 9;
+    assert(uart_push(&w, &a, now));
+    a.data[0] = 2;
+    assert(uart_push(&w, &a, now) && w.count == 1);
+    uart_slot_t *s = uart_due(&w, now);
+    assert(s && s->size == 64 && s->data[0] == 1 && s->data[32] == 2);
+    assert(!uart_push(&w, &cmd, now));
+    assert(!uart_ack(&w, 7, 1)); /* ACK before submission */
+    for (unsigned i = 1; i <= UART_WINDOW; i++) {
+        if (i > 1) assert(uart_push(&w, &a, now));
+        s = uart_due(&w, now);
+        assert(s && s->id == i);
+        s->attempts++;
+        s->last_tx = now;
+    }
+    assert(!uart_push(&w, &a, now) && !uart_due(&w, now + 29));
+    assert(uart_wait_ms(uart_at(&w, 0), now + 29) == 1);
+    assert(!uart_ack(&w, 6, 3) && !uart_ack(&w, 7, 5));
+    /* First packet lost, later packets arrive out of order. No receiver
+     * progress on a full queue. A missing ACK causes a duplicate only. */
+    uint32_t last = 0;
+    unsigned executions = 0;
+    assert(!uart_in_order(last, 2, 0) && !uart_in_order(last, 3, 0));
+    assert(uart_in_order(last, 1, 0)); /* enqueue failed, don't advance */
+    for (unsigned i = 1; i <= UART_WINDOW; i++) {
+        s = uart_due(&w, now + 30);
+        assert(s && s->id == i && uart_in_order(last, s->id, s->sub));
+        last = s->id;
+        executions++;
+        assert(!uart_in_order(last, s->id, WL_RESUME));
+        assert(uart_ack(&w, 7, i) && !uart_ack(&w, 7, i));
+    }
+    assert(executions == UART_WINDOW && !w.count);
+    assert(uart_push(&w, &cmd, now) && !uart_push(&w, &a, now));
+    s = uart_due(&w, now);
+    s->attempts = UART_TRIES;
+    s->last_tx = now;
+    assert(!uart_expired(s, now + 29) && uart_expired(s, now + 30));
+    uart_abandon_head(&w);
+    assert(uart_push(&w, &a, now + 30));
+    s = uart_due(&w, now + 30);
+    assert(s->id == 6 && uart_in_order(last, 6, s->sub));
+    assert(!uart_in_order(6, 5, WL_RESUME));
+    s->attempts++;
+    assert(uart_push(&w, &a, now + 100));
+    assert(uart_expired(s, now + 330));
+    uart_abandon_head(&w);
+    assert(w.count == 1 && !uart_expired(uart_at(&w, 0), now + 330));
+    assert(uart_in_order(last, 7, uart_at(&w, 0)->sub));
+    assert(!uart_ack(&w, 7, 6));
+    /* Repeated queue wrap and cumulative ACK loss, then peer reboot. */
+    w = (uart_window_t){.generation = 8};
+    assert(!uart_push(&w, &a, 0));
+    a.generation = 8;
+    for (unsigned i = 0; i < 3000; i++) {
+        for (unsigned j = 0; j < 3; j++) {
+            assert(uart_push(&w, &a, i));
+            s = uart_due(&w, i);
+            assert(s && s->id == i * 3 + j + 1);
+            s->last_tx = i;
+            s->attempts++;
+        }
+        assert(!uart_ack(&w, 7, s->id));
+        assert(uart_ack(&w, 8, s->id) && !w.count);
+    }
+    w.last_id = UINT32_MAX;
+    assert(!uart_push(&w, &a, 0));
+    wl_header_t h = {WL_CONTROL, WL_HOST, WL_RESUME | 1, 2, 12, 13, 45};
+    assert(wl_valid(&h));
+    h.sub |= 2;
+    assert(!wl_valid(&h));
+    h.type = WL_DAP;
+    assert(!wl_valid(&h));
+    h.type = WL_SERIAL;
+    h.sub = WL_RESUME;
+    assert(wl_valid(&h));
+    puts("PASS UART window: batching, barriers, loss, ACKs, ordering, expiry, resume, wrap, reboot");
+}
 
 static void protocol(void)
 {
@@ -27,6 +113,8 @@ static void protocol(void)
     wl_encode(frame, &ack);
     assert(wl_decode(&got, frame, WL_HEADER, WL_HOST) && got.id == ack.id);
     assert(!wl_decode(&got, frame, WL_HEADER + 1, WL_HOST));
+    frame[2] = 3;
+    assert(!wl_decode(&got, frame, WL_HEADER, WL_HOST));
     frame[2] = 2;
     assert(!wl_decode(&got, frame, WL_HEADER, WL_HOST));
     wl_encode(frame, &h);
@@ -221,6 +309,7 @@ static size_t exchange(void) { return bridge_probe_exchange(write_cmd, sizeof(wr
 int main(void)
 {
     protocol();
+    serial_window();
     assert(!bridge_host_init() && !bridge_slave_init() && worker && registrations == 2);
     assert(exchange() == 3 && !out[1] && out[2] == 8 && !sends && !executions);
     assert(dap_link_error(0, out) == 2 && !out[0] && !out[1]);
