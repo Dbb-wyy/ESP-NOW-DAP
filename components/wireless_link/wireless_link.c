@@ -45,7 +45,8 @@ static atomic_uint dap_total_us, dap_peak_us, dap_wait_samples, dap_wait_total_u
 #endif
 static atomic_int rssi, beacon_rssi;
 static uint32_t serial_last;
-static atomic_uint expired_line_state;
+static atomic_uint expired_line_state, expired_baud;
+static atomic_bool expired_led;
 static atomic_uint serial_retry, serial_timeout, serial_duplicate, serial_rx_busy;
 static atomic_uint serial_full, serial_stale, serial_exhausted, serial_unhandled;
 static atomic_uint serial_unsent_bytes, serial_unknown_bytes;
@@ -119,8 +120,14 @@ bool wlink_link_weak(void)
 }
 
 /* Installed once before starting the radio. */
-static void (*peer_observer)(uint32_t, unsigned);
-void wlink_set_peer_observer(void (*observer)(uint32_t, unsigned))
+static void (*uart_reset)(void);
+void wlink_set_uart_reset_handler(void (*handler)(void))
+{
+    uart_reset = handler;
+}
+
+static void (*peer_observer)(uint32_t, unsigned, unsigned, bool);
+void wlink_set_peer_observer(void (*observer)(uint32_t, unsigned, unsigned, bool))
 {
     peer_observer = observer;
 }
@@ -316,6 +323,10 @@ static void serial_sender(void *arg)
             const uart_slot_t *head = uart_at(&w, 0);
             if (head->type == WL_CONTROL && (head->sub & ~WL_RESUME) == 1)
                 expired_line_state++;
+            if (head->type == WL_CONTROL && (head->sub & ~WL_RESUME) == 0)
+                expired_baud++;
+            if (head->type == WL_CONTROL && (head->sub & ~WL_RESUME) == 2)
+                expired_led = true;
             serial_discard(head);
             serial_timeout++;
             uart_abandon_head(&w);
@@ -377,20 +388,33 @@ static void on_receive(const esp_now_recv_info_t *info, const uint8_t *p, int le
     if (xQueueSend(rx_queue, &item, 0) != pdTRUE) rx_drop++;
 }
 
+/* Only the UART worker calls this. A change may arrive during an old
+   callback, so do not drive GPIO directly from the discovery worker. */
+static void uart_deliver(const serial_frame_t *r)
+{
+    static uint32_t seen;
+    uint32_t current = wlink_generation();
+    if (seen != current) {
+        if (seen && uart_reset) uart_reset();
+        seen = current;
+    }
+    if (!r->size) return; /* Local wakeup, not a wire frame. */
+    if (r->ticket.generation != current) {
+        serial_stale++;
+        uart_drop++;
+        return;
+    }
+    wlink_channel_t ch = r->type == WL_SERIAL ? WLINK_CHANNEL_SERIAL : WLINK_CHANNEL_SERIAL_CMD;
+    wlink_rx_cb_t cb = handlers[ch];
+    if (cb) cb(ch, r->sub, r->ticket, r->data, r->size);
+    else { serial_unhandled++; uart_drop++; }
+}
+
 static void uart_worker(void *arg)
 {
     serial_frame_t r;
     while (true) {
-        if (!xQueueReceive(uart_queue, &r, portMAX_DELAY)) continue;
-        if (r.ticket.generation != generation) {
-            serial_stale++;
-            uart_drop++;
-            continue;
-        }
-        wlink_channel_t ch = r.type == WL_SERIAL ? WLINK_CHANNEL_SERIAL : WLINK_CHANNEL_SERIAL_CMD;
-        wlink_rx_cb_t cb = handlers[ch];
-        if (cb) cb(ch, r.sub, r.ticket, r.data, r.size);
-        else { serial_unhandled++; uart_drop++; }
+        if (xQueueReceive(uart_queue, &r, portMAX_DELAY)) uart_deliver(&r);
     }
 }
 
@@ -458,8 +482,15 @@ static void dispatch(const rx_frame_t *rx)
         xSemaphoreGive(tx_lock);
         wake_serial(&need_lock);
         if (accepted && session.confirmed && peer_observer)
-            peer_observer(wlink_generation(), expired_line_state);
+            peer_observer(wlink_generation(), expired_line_state, expired_baud,
+                          atomic_exchange(&expired_led, false));
         if (accepted && changed) {
+            /* A full queue already guarantees a wakeup. The UART task handles
+               the change after old in-flight work, before any new commands. */
+            if (uart_reset) {
+                const serial_frame_t wake = {0};
+                xQueueSend(uart_queue, &wake, 0);
+            }
             xTaskNotifyGive(serial_task);
             /* Prompt another challenge now that we can answer with READY. */
             transmit(WL_HELLO, 0, (wlink_ticket_t){0, LINK_GROUP}, 0, NULL, 0, NULL);

@@ -81,8 +81,110 @@ static int esp_now_send(const uint8_t *mac, const uint8_t *buf, size_t n) {
     return 0;
 }
 #define discover(...) assert(0)
+#define BRIDGE_ROLE_HOST_ID 1
+#define BRIDGE_ROLE_SLAVE_ID 2
+typedef int esp_timer_handle_t;
+static int timer_error;
+static bool pin_boot, pin_reset;
+static unsigned pin_writes;
+static void target_uart_set_boot_reset_pins(bool boot, bool reset) {
+    pin_boot = boot; pin_reset = reset; pin_writes++;
+}
+#define esp_timer_start_once(timer, us) (timer_error)
+#define esp_timer_stop(timer) ((void)0)
+#define bridge_probe_handle_esp32_tdi_bootstrapping(...) ((void)0)
+#define target_uart_set_baudrate(baud) ESP_OK
+#define ESP_LOGE(...) ((void)0)
+#define BRIDGE_ROLE_ID 1
+#define status_led_notify_swd_session(...) ((void)0)
+#define status_led_notify_serial_session(...) ((void)0)
 """
 TEST = r"""
+static void check_timer(void) {
+    int mutex = 1;
+    line_lock = &mutex;
+    assert(!bridge_apply_line_state(false, true) && pin_boot && !pin_reset);
+    assert(!bridge_apply_line_state(true, true));
+    clock_ms += 10;
+    assert(!bridge_apply_line_state(true, false));
+    bridge_state_change_timer_cb(NULL); // old callback already dequeued
+    assert(!pin_boot && pin_reset && pin_writes == 2);
+    assert(!bridge_apply_line_state(true, true));
+    clock_ms += 5;
+    assert(!bridge_apply_line_state(true, true)); // arm a later deadline
+    clock_ms += 5;
+    bridge_state_change_timer_cb(NULL);
+    assert(pin_writes == 2);
+    clock_ms += 5;
+    bridge_state_change_timer_cb(NULL);
+    assert(pin_boot && pin_reset && pin_writes == 3);
+    timer_error = ESP_ERR_INVALID_STATE;
+    assert(bridge_apply_line_state(true, true) == timer_error);
+    assert(pin_boot && pin_reset && pin_writes == 4 && mutex);
+}
+static unsigned released, controls;
+static void release_lines(void) { released++; }
+static void receive_line(wlink_channel_t c, uint8_t sub, wlink_ticket_t ticket,
+                         const uint8_t *data, size_t len) {
+    assert(c == WLINK_CHANNEL_SERIAL_CMD && ticket.generation == generation);
+    controls++;
+}
+static void check_recovery(void) {
+    int mutex = 1;
+    cdc_lock = &mutex;
+    queue_t queue = {sizeof(uart_slot_t)};
+    serial_tx = &queue;
+    generation = 7;
+    ready_generation = 0;
+    assert(bridge_serial_set_baudrate(230400) == ESP_OK && !queue.count);
+    ready_generation = 7;
+    bridge_peer_confirmed(7, 0, 0, false);
+    uart_slot_t item;
+    uint32_t baud;
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == BRIDGE_SERCMD_LINE_CODING);
+    memcpy(&baud, item.data, 4);
+    assert(baud == 230400);
+    bridge_peer_confirmed(7, 0, 0, false);
+    assert(!queue.count);
+    bridge_peer_confirmed(7, 0, 1, false);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == BRIDGE_SERCMD_LINE_CODING);
+    ready_generation = generation = 8;
+    bridge_peer_confirmed(8, 0, 1, false);
+    assert(xQueueReceive(&queue, &item, 0) && item.generation == 8 && item.sub == 0);
+    assert(!bridge_serial_set_line_state(false, true)); // assert reset
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 1 && item.data[1]);
+    bridge_peer_confirmed(8, 1, 1, false); // never repeat assertion
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 2 && !queue.count);
+    queue.count = 4;
+    assert(bridge_serial_set_line_state(false, false) == ESP_ERR_NO_MEM);
+    queue.count = 0;
+    bridge_peer_confirmed(8, 1, 1, false);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 1 && !item.data[0] && !item.data[1]);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 2);
+    bridge_peer_confirmed(8, 2, 1, false);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 1 && !item.data[0] && !item.data[1]);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 2 && !queue.count);
+    bridge_peer_confirmed(8, 2, 1, true);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 2 && !queue.count);
+    bridge_usb_closed();
+    bridge_peer_confirmed(8, 3, 2, false);
+    assert(xQueueReceive(&queue, &item, 0) && item.sub == 2 && !queue.count && mutex);
+    wlink_set_uart_reset_handler(release_lines);
+    handlers[WLINK_CHANNEL_SERIAL_CMD] = receive_line;
+    serial_frame_t msg = {.type=WL_CONTROL,.ticket={8,1},.size=2};
+    uart_deliver(&msg);
+    assert(!released && controls == 1);
+    generation = 9;
+    uart_deliver(&msg); // stale frame wakes the worker even when the queue was full
+    uart_deliver(&(serial_frame_t){0});
+    assert(released == 1 && controls == 1);
+    msg.ticket.generation = 9;
+    uart_deliver(&msg);
+    assert(released == 1 && controls == 2);
+    generation = 10;
+    uart_deliver(&(serial_frame_t){0});
+    assert(released == 2 && controls == 2);
+}
 static void *run(void *arg) {
     assert(!sem_wait(&resume));
     serial_sender(NULL);
@@ -189,6 +291,8 @@ int main(void) {
     assert(first.dap_peak_us == 9130 && first.dap_total_us == 13150);
     assert(first.dap_wait_samples == 1 && first.uart_full == 1);
     assert(first.generation == generation && first.mac_fail == mac_fail);
+    check_recovery();
+    check_timer();
     puts("PASS UART scheduler: lock/idle wake, DAP, ACK priority, RX full, retry, timeout, reboot");
 }
 """
@@ -199,8 +303,17 @@ def main():
     src = (LINK / "wireless_link.c").read_text()
     parts = [("static const char *TAG", "static unsigned initial_rate"),
              ("#if ESP_IDF_VERSION", "static void on_receive"),
+             ("static void uart_deliver(", "static void uart_worker("),
              ("static void dispatch(", "static void report(void)")]
     body = "\n".join(src[src.index(a):src.index(b)] for a, b in parts)
+    bridge = (LINK.parent / "bridge" / "bridge.c").read_text()
+    private = (LINK.parent / "bridge" / "bridge_priv.h").read_text()
+    body += bridge[bridge.index("static esp_timer_handle_t s_state_change_timer;"):bridge.index("static esp_err_t bridge_init_state_change_timer(")]
+    body += bridge[bridge.index("static void bridge_line_state_map("):bridge.index("void bridge_on_uart_data(")]
+    body += "\n".join(line for line in private.splitlines() if line.startswith("#define BRIDGE_SERCMD_"))
+    body += "\n" + bridge[bridge.index("static SemaphoreHandle_t cdc_lock;"):bridge.index("#endif", bridge.index("static SemaphoreHandle_t cdc_lock;"))]
+    body += bridge[bridge.index("static void bridge_peer_confirmed("):bridge.index("#endif /* BRIDGE_WIRELESS */")]
+    body += bridge[bridge.index("esp_err_t bridge_serial_set_baudrate("):bridge.index("/*\n * The USB device side")]
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / "uart.c"
         test.write_text(MOCK + body + TEST)

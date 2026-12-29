@@ -36,7 +36,10 @@ void wlink_read_diag(wlink_diag_t *out);
 /* LED task only. Samples counter deltas without resetting diagnostic totals. */
 bool wlink_link_weak(void);
 /* Called by the link task upon authenticated peer confirmation. */
-void wlink_set_peer_observer(void (*observer)(uint32_t generation, unsigned expired));
+void wlink_set_peer_observer(void (*observer)(uint32_t generation, unsigned line_expired,
+                                         unsigned baud_expired, bool led_expired));
+/* Installed before startup. Serialized with the target UART callbacks. */
+void wlink_set_uart_reset_handler(void (*handler)(void));
 /* Called synchronously, immediately before handing a frame to Wi-Fi. */
 typedef struct { bool (*current)(uint32_t); uint32_t token; } wlink_guard_t;
 esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *payload, size_t len,

@@ -12,7 +12,6 @@
  */
 
 #include <inttypes.h>
-#include <stdatomic.h>
 #include <string.h>
 
 #include "sdkconfig.h"
@@ -34,6 +33,7 @@
 #if BRIDGE_WIRELESS
 #include "wireless_link.h"
 #endif
+#include "freertos/semphr.h"
 
 static const char *TAG = "bridge";
 
@@ -65,12 +65,20 @@ void bridge_dap_track_session(const uint8_t *data, size_t len)
 #if BRIDGE_LOCAL_TARGET
 
 static esp_timer_handle_t s_state_change_timer;
+static SemaphoreHandle_t line_lock;
+static int64_t release_due_us;
 
 static void bridge_state_change_timer_cb(void *arg)
 {
     (void)arg;
-    ESP_LOGI(TAG, "BOOT = 1, RST = 1");
-    target_uart_set_boot_reset_pins(true, true);
+    /* A one-shot can be dequeued before esp_timer_stop(). Serialize the
+       final check and write with cancellation of any older release. */
+    xSemaphoreTake(line_lock, portMAX_DELAY);
+    if (release_due_us && esp_timer_get_time() >= release_due_us) {
+        release_due_us = 0;
+        target_uart_set_boot_reset_pins(true, true);
+    }
+    xSemaphoreGive(line_lock);
 }
 
 static esp_err_t bridge_init_state_change_timer(void)
@@ -79,6 +87,8 @@ static esp_err_t bridge_init_state_change_timer(void)
         return ESP_OK;
     }
 
+    if (!line_lock) line_lock = xSemaphoreCreateMutex();
+    if (!line_lock) return ESP_ERR_NO_MEM;
     const esp_timer_create_args_t timer_args = {
         .callback = bridge_state_change_timer_cb,
         .name = "bridge_state_change",
@@ -108,19 +118,28 @@ static void bridge_line_state_map(bool dtr, bool rts, bool *boot, bool *rst)
    DTR=1 & RTS=0 with a temporary DTR=1 & RTS=1 in between. */
 static esp_err_t bridge_line_state_defer_defaults(void)
 {
-    ESP_ERROR_CHECK(esp_timer_start_once(s_state_change_timer, 10 * 1000 /*us*/));
-    return ESP_OK;
+    release_due_us = esp_timer_get_time() + 10000;
+    esp_err_t err = esp_timer_start_once(s_state_change_timer, 10000);
+    if (err != ESP_OK) {
+        release_due_us = 0;
+        target_uart_set_boot_reset_pins(true, true);
+    }
+    return err;
 }
 
 /* Orchestration: stop the pending deferral, map, drive the pins, then restore the
    default baudrate and hold TDI low while the target leaves reset. */
 esp_err_t bridge_apply_line_state(bool dtr, bool rts)
 {
-    esp_timer_stop(s_state_change_timer);  /* may not be running, the return value is not interesting */
-
+    xSemaphoreTake(line_lock, portMAX_DELAY);
+    esp_timer_stop(s_state_change_timer);
+    release_due_us = 0;
     if (dtr && rts) {
-        return bridge_line_state_defer_defaults();
+        esp_err_t err = bridge_line_state_defer_defaults();
+        xSemaphoreGive(line_lock);
+        return err;
     }
+    xSemaphoreGive(line_lock);
 
     bool boot;
     bool rst;
@@ -147,6 +166,15 @@ esp_err_t bridge_apply_line_state(bool dtr, bool rts)
 
     return ESP_OK;
 }
+
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_SLAVE_ID
+static void bridge_release_lines(void)
+{
+    /* A new host boot invalidates all pending control edges. A temporary
+       radio fade in the same session must not touch either pin. */
+    bridge_apply_line_state(false, false);
+}
+#endif
 
 void bridge_on_uart_data(const uint8_t *data, size_t len)
 {
@@ -206,10 +234,22 @@ void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t 
 }
 
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
-static atomic_bool cdc_dtr, resync_led;
+/* Serialize only control producers (USB task and link worker). The queue
+   pushes below never wait for Wi-Fi. DAP and UART data do not take this lock. */
+static SemaphoreHandle_t cdc_lock;
+static bool cdc_dtr, resync_led, release_requested, retry_release, retry_baud;
+static uint32_t cdc_baud, release_generation;
+
+static esp_err_t send_baud(void)
+{
+    esp_err_t err = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_CODING,
+                                      &cdc_baud, sizeof(cdc_baud));
+    retry_baud = err != ESP_OK;
+    return err;
+}
 #endif
 
-static void bridge_peer_confirmed(uint32_t gen, unsigned expired)
+static void bridge_peer_confirmed(uint32_t gen, unsigned expired, unsigned baud_expired, bool led_expired)
 {
     static uint32_t previous;
     bool changed = previous != gen;
@@ -218,20 +258,31 @@ static void bridge_peer_confirmed(uint32_t gen, unsigned expired)
         status_led_notify_swd_session(false);
     }
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
-    static unsigned last_expired;
-    bool refresh = atomic_exchange(&resync_led, false) || expired != last_expired;
-    last_expired = expired;
-    const uint8_t dtr = atomic_load(&cdc_dtr);
-    /* A normal DTR edge travels with LINE_STATE. Repair missing edges without
-       replaying BOOT/RST, including a port opened before the slave booted. */
-    if (refresh || (changed && dtr)) {
-        esp_err_t err = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LED_SESSION,
-                                          &dtr, sizeof(dtr));
-        /* A concurrent USB edge may have queued a newer value before ours. */
-        if (err != ESP_OK || dtr != atomic_load(&cdc_dtr)) resync_led = true;
+    static unsigned last_expired, last_baud_expired;
+    xSemaphoreTake(cdc_lock, portMAX_DELAY);
+    bool refresh = resync_led || led_expired || expired != last_expired || (changed && cdc_dtr);
+    /* Never synthesize a low edge. Repair only an explicit USB request to
+       release both pins, and only within the same remote boot. */
+    if (gen != release_generation) release_requested = retry_release = false;
+    if (release_requested && (retry_release || expired != last_expired)) {
+        const uint8_t lines[2] = {cdc_dtr, cdc_dtr};
+        retry_release = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE,
+                                           lines, sizeof(lines)) != ESP_OK;
     }
+    if (cdc_baud && (changed || retry_baud || baud_expired != last_baud_expired))
+        send_baud();
+    if (refresh) {
+        const uint8_t dtr = cdc_dtr;
+        resync_led = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LED_SESSION,
+                                        &dtr, sizeof(dtr)) != ESP_OK;
+    }
+    last_expired = expired;
+    last_baud_expired = baud_expired;
+    xSemaphoreGive(cdc_lock);
 #else
     (void)expired;
+    (void)baud_expired;
+    (void)led_expired;
     if (changed) status_led_notify_serial_session(false);
 #endif
 }
@@ -259,14 +310,12 @@ esp_err_t bridge_serial_send(const uint8_t *data, size_t len)
 esp_err_t bridge_serial_set_baudrate(uint32_t baud)
 {
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
-    uint8_t payload[sizeof(uint32_t)];
-    memcpy(payload, &baud, sizeof(baud));
-
-    if (!wlink_peer_ready()) {
-        ESP_LOGD(TAG, "No peer yet, baudrate %" PRIu32 " not forwarded", baud);
-        return ESP_OK;
-    }
-    return wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_CODING, payload, sizeof(payload));
+    xSemaphoreTake(cdc_lock, portMAX_DELAY);
+    cdc_baud = baud;
+    retry_baud = true;
+    esp_err_t err = wlink_peer_ready() ? send_baud() : ESP_OK;
+    xSemaphoreGive(cdc_lock);
+    return err;
 #else
     return target_uart_set_baudrate(baud);
 #endif
@@ -277,7 +326,12 @@ static void bridge_usb_closed(void)
     status_led_notify_swd_session(false);
     status_led_notify_serial_session(false);
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
-    if (atomic_exchange(&cdc_dtr, false)) resync_led = true;
+    xSemaphoreTake(cdc_lock, portMAX_DELAY);
+    if (cdc_dtr) resync_led = true;
+    cdc_dtr = false;
+    cdc_baud = 0;
+    release_requested = retry_release = retry_baud = false;
+    xSemaphoreGive(cdc_lock);
 #endif
 }
 
@@ -285,17 +339,20 @@ esp_err_t bridge_serial_set_line_state(bool dtr, bool rts)
 {
     status_led_notify_serial_session(dtr);
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    xSemaphoreTake(cdc_lock, portMAX_DELAY);
     cdc_dtr = dtr;
-    const uint8_t payload[2] = { dtr ? 1 : 0, rts ? 1 : 0 };
-
-    if (!wlink_peer_ready()) {
-        resync_led = true;
-        ESP_LOGD(TAG, "No peer yet, DTR/RTS not forwarded");
-        return ESP_OK;
-    }
-    esp_err_t err = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE,
-                                      payload, sizeof(payload));
-    if (err != ESP_OK) resync_led = true;
+    release_requested = dtr == rts;
+    release_generation = wlink_generation();
+    const uint8_t payload[2] = { dtr, rts };
+    bool ready = wlink_peer_ready();
+    esp_err_t err = ready ? wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE,
+                                              payload, sizeof(payload)) : ESP_OK;
+    resync_led = !ready || err != ESP_OK;
+    retry_release = release_requested && resync_led;
+    /* The slave restores 115200 when RST is asserted. Do not reapply an
+       older pre-reset baud after a session change. */
+    if (!dtr && rts && ready && err == ESP_OK) cdc_baud = 0;
+    xSemaphoreGive(cdc_lock);
     return err;
 #else
     return bridge_apply_line_state(dtr, rts);
@@ -389,6 +446,12 @@ esp_err_t bridge_start(void)
 {
     esp_err_t err = ESP_OK;
 #if BRIDGE_WIRELESS
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    cdc_lock = xSemaphoreCreateMutex();
+    if (!cdc_lock) return ESP_ERR_NO_MEM;
+#else
+    wlink_set_uart_reset_handler(bridge_release_lines);
+#endif
     wlink_set_peer_observer(bridge_peer_confirmed);
 #endif
 #if BRIDGE_HAS_USB
