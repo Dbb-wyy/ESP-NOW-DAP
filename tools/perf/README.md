@@ -63,3 +63,7 @@ JSON 和 Markdown 默认写入 `perf_out/`，包含参数、样本统计、首�
 `uart_stress.py` 读取并核对目标 Flash 中的镜像，再写 RAM 切换测试模式。使用配套的 demo ELF 和 BIN，测试应使用新输出目录。并发读回用 `--expect-sha256` 提供独立参考，配合 `--strict` 检查串口完整性和负载是否完成。模式切换或写入的结果未知时先核对状态。
 
 每轮默认保存 `result.json`，含每次读回的大小和 SHA-256。异常数据和日志按检查结果保留。`--keep-raw` 留下完整读回、日志、串口捕获及波形 CSV。波形频率按目标时间戳计算。原片备份放入 `perf_out/backups/`，对照放入 `perf_out/baselines/`，结果放入 `perf_out/results/`。同一组对照保持目标镜像、请求时钟、负载和摆位一致。
+
+## S3 本地诊断（开发分支）
+
+无线主机编入[诊断 v1](../../docs/protocol.md)后，使用安装了 PyUSB 和 libusb 的 Python 运行 `python3 -B tools/perf/diag.py`。只接收一台 `303a:1002`，成功向标准输出写一份 JSON。使用设备级控制请求，不设置 USB 配置、不占用 DAP 接口。旧固件、超时、权限不足、存在多个匹配设备或版本不符时返回非零。无线断开但 USB 仍在线时，查看 `link_up`。实板并发与开销验收待完成。

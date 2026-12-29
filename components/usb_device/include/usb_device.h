@@ -34,6 +34,15 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "sdkconfig.h"
+
+#define USB_DIAG_REQUEST 0xd1u
+#define USB_DIAG_VERSION 1u
+#define USB_DIAG_BYTES 96u
+
+static inline bool usb_diag_valid(uint8_t type, uint16_t version, uint16_t index, uint16_t length)
+{
+    return type == 0xc0 && version == USB_DIAG_VERSION && index == 0 && length == USB_DIAG_BYTES;
+}
 #include "esp_err.h"
 #include "freertos/FreeRTOS.h"
 

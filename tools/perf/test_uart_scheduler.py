@@ -10,6 +10,7 @@ MOCK = r"""
 #include <semaphore.h>
 #include <stdio.h>
 #include <stdatomic.h>
+#define CONFIG_BRIDGE_ROLE_WIRELESS_HOST 1
 #include "wireless_link.h"
 #include "uart_window.h"
 typedef unsigned TickType_t, TaskHandle_t;
@@ -176,6 +177,18 @@ int main(void) {
     assert(wlink_link_weak());
     generation++;
     assert(!wlink_link_weak());
+    wlink_diag_t first, second;
+    wlink_report_transaction(true, 3, 4020);
+    wlink_report_transaction(false, 1, 9130);
+    feedback = -1;
+    wlink_read_diag(&first);
+    assert(atomic_exchange(&slowest, 0) == 9130); // Simulate console sampling.
+    wlink_read_diag(&second);
+    assert(!memcmp(&first, &second, sizeof first) && feedback == -1);
+    assert(first.dap_ok == 1 && first.dap_fail == 1 && first.dap_retries == 5);
+    assert(first.dap_peak_us == 9130 && first.dap_total_us == 13150);
+    assert(first.dap_wait_samples == 1 && first.uart_full == 1);
+    assert(first.generation == generation && first.mac_fail == mac_fail);
     puts("PASS UART scheduler: lock/idle wake, DAP, ACK priority, RX full, retry, timeout, reboot");
 }
 """
@@ -186,7 +199,7 @@ def main():
     src = (LINK / "wireless_link.c").read_text()
     parts = [("static const char *TAG", "static unsigned initial_rate"),
              ("#if ESP_IDF_VERSION", "static void on_receive"),
-             ("static void dispatch(", "void wlink_report_transaction")]
+             ("static void dispatch(", "static void report(void)")]
     body = "\n".join(src[src.index(a):src.index(b)] for a, b in parts)
     with tempfile.TemporaryDirectory() as tmp:
         test = Path(tmp) / "uart.c"

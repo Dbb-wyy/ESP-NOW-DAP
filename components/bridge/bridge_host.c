@@ -4,6 +4,7 @@
 #include "sdkconfig.h"
 #include "bridge_priv.h"
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+#include <stdatomic.h>
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/queue.h"
@@ -20,6 +21,7 @@ typedef struct {
 } reply_t;
 
 static QueueHandle_t replies;
+static atomic_uint reply_drops;
 
 static void receive_reply(wlink_channel_t channel, uint8_t sub, wlink_ticket_t ticket,
                           const uint8_t *payload, size_t size)
@@ -27,8 +29,10 @@ static void receive_reply(wlink_channel_t channel, uint8_t sub, wlink_ticket_t t
     if (!size || size > BRIDGE_SWD_PKT_SIZE) return;
     reply_t msg = {.ticket = ticket, .size = size};
     memcpy(msg.data, payload, size);
-    if (xQueueSend(replies, &msg, 0) != pdTRUE)
+    if (xQueueSend(replies, &msg, 0) != pdTRUE) {
+        reply_drops++;
         ESP_LOGW(TAG, "reply queue full, id=%" PRIu32, ticket.id);
+    }
 }
 
 esp_err_t bridge_host_init(void)
@@ -126,10 +130,19 @@ size_t bridge_probe_exchange(const uint8_t *req, size_t len, uint8_t *out, uint3
 esp_err_t bridge_probe_handle_command(uint8_t cmd, uint16_t wValue,
                                       const uint8_t **out_data, size_t *out_len)
 {
-    /* Vendor control requests cannot be served remotely: the CMSIS-DAP bulk backend
-       does not use them, and the firmware caps descriptor lives in the device. */
-    (void)cmd;
-    (void)wValue;
+    /* EP0 is serialized. Keep the response alive until the transfer completes. */
+    static wlink_diag_t snapshot;
+    _Static_assert(sizeof(snapshot) == USB_DIAG_BYTES, "diagnostic ABI size");
+    if (cmd == USB_DIAG_REQUEST && wValue == USB_DIAG_VERSION && out_data && out_len) {
+        wlink_read_diag(&snapshot);
+        snapshot.magic = 0x31444c57u; /* WLD1 */
+        snapshot.version = USB_DIAG_VERSION;
+        snapshot.size = sizeof(snapshot);
+        snapshot.dap_reply_drop = reply_drops;
+        *out_data = (const uint8_t *)&snapshot;
+        *out_len = sizeof(snapshot);
+        return ESP_OK;
+    }
     if (out_data != NULL) {
         *out_data = NULL;
     }

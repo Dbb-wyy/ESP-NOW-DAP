@@ -40,6 +40,9 @@ static atomic_int feedback;
 static atomic_uint rate;
 static atomic_uint mac_ok, mac_fail, rejected, rx_drop, tx_fail;
 static atomic_uint dap_ok, dap_fail, retransmits, slowest, uart_drop;
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+static atomic_uint dap_total_us, dap_peak_us, dap_wait_samples, dap_wait_total_us;
+#endif
 static atomic_int rssi, beacon_rssi;
 static uint32_t serial_last;
 static atomic_uint expired_line_state;
@@ -188,6 +191,9 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
         type == WL_SERIAL || type == WL_CONTROL || type == WL_SERIAL_ACK
             ? 0 : pdMS_TO_TICKS(30) + 1;
     if (len > WL_PAYLOAD || (len && !data)) return ESP_ERR_INVALID_ARG;
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    const int64_t started = type == WL_DAP ? esp_timer_get_time() : 0;
+#endif
     /* Arm before trying so completion between try and sleep is remembered. */
     if (!timeout) need_lock = true;
     if (xSemaphoreTake(tx_lock, timeout) != pdTRUE) return ESP_ERR_TIMEOUT;
@@ -207,6 +213,13 @@ static esp_err_t transmit(uint8_t type, uint8_t sub, wlink_ticket_t ticket,
         err = ESP_ERR_TIMEOUT;
         goto finish;
     }
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    /* Only successful acquisitions, before PHY rate selection or submission. */
+    if (type == WL_DAP) {
+        dap_wait_total_us += (uint32_t)(esp_timer_get_time() - started);
+        dap_wait_samples++;
+    }
+#endif
     if (!timeout) need_idle = false;
     int previous = atomic_exchange(&feedback, 0);
 #if !CONFIG_WLINK_ADAPTIVE
@@ -501,11 +514,34 @@ void wlink_report_transaction(bool success, unsigned attempts, int64_t elapsed_u
     } else {
         dap_fail++;
     }
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    /* The host DAP worker is the sole writer. Unlike slowest, this peak
+       survives the periodic console report. */
+    dap_total_us += (uint32_t)elapsed_us;
+    if (elapsed_us > dap_peak_us) dap_peak_us = (uint32_t)elapsed_us;
+#endif
     if (attempts > 1) retransmits += attempts - 1;
     unsigned peak = atomic_load(&slowest);
     while (elapsed_us > peak &&
            !atomic_compare_exchange_weak(&slowest, &peak, (unsigned)elapsed_us)) {}
 }
+
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+void wlink_read_diag(wlink_diag_t *out)
+{
+    /* Independent atomic samples. No radio lock, feedback consumption or reset. */
+    *out = (wlink_diag_t){
+        .uptime_ms = now_ms(), .generation = wlink_generation(), .link_up = wlink_link_up(),
+        .configured_mbps = rate, .rssi_dbm = rssi,
+        .mac_ok = mac_ok, .mac_fail = mac_fail, .tx_fail = tx_fail, .rx_drop = rx_drop,
+        .dap_ok = dap_ok, .dap_fail = dap_fail, .dap_retries = retransmits,
+        .dap_total_us = dap_total_us, .dap_peak_us = dap_peak_us,
+        .dap_wait_samples = dap_wait_samples, .dap_wait_total_us = dap_wait_total_us,
+        .uart_drop = uart_drop, .uart_retries = serial_retry, .uart_timeout = serial_timeout,
+        .uart_full = serial_full,
+    };
+}
+#endif
 
 static void report(void)
 {

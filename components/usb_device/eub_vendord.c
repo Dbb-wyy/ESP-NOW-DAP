@@ -202,6 +202,11 @@ bool tud_vendor_control_xfer_cb(const uint8_t rhport, const uint8_t stage, tusb_
         return true;
     }
 
+#if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
+    if (request->bRequest == USB_DIAG_REQUEST &&
+        !usb_diag_valid(request->bmRequestType, request->wValue, request->wIndex, request->wLength))
+        return false;
+#endif
     switch (request->bmRequestType_bit.type) {
 #if CONFIG_BRIDGE_ROLE_WIRELESS_HOST
     case TUSB_REQ_TYPE_STANDARD:
@@ -214,7 +219,7 @@ bool tud_vendor_control_xfer_cb(const uint8_t rhport, const uint8_t stage, tusb_
         return false;
 #endif
     case TUSB_REQ_TYPE_VENDOR:
-        ESP_LOGI(TAG, "bRequest: (%d) wValue: (%d) wIndex: (%d)",
+        ESP_LOGD(TAG, "bRequest: (%d) wValue: (%d) wIndex: (%d)",
                  request->bRequest, request->wValue, request->wIndex);
 
         switch (request->bRequest) {

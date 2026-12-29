@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "bridge_priv.h"
+#include "usb_device.h"
 #include "debug_probe.h"
 #include "wireless_link_priv.h"
 #include "uart_window.h"
@@ -263,6 +264,7 @@ esp_err_t wlink_register_rx(wlink_channel_t c, wlink_rx_cb_t cb)
     return ESP_OK;
 }
 bool wlink_peer_ready(void) { return session != 0; }
+void wlink_read_diag(wlink_diag_t *out) { *out = (wlink_diag_t){.rssi_dbm = -70}; }
 uint32_t wlink_generation(void) { return session; }
 bool usb_device_vendor_current(uint32_t g) { return g == usb; }
 void wlink_report_transaction(bool ok, unsigned attempts, int64_t time) {}
@@ -333,6 +335,16 @@ int main(void)
 {
     protocol();
     serial_window();
+    const uint8_t *diag;
+    size_t diag_len;
+    assert(usb_diag_valid(0xc0, 1, 0, 96));
+    assert(!usb_diag_valid(0x40, 1, 0, 96) && !usb_diag_valid(0xc1, 1, 0, 96));
+    assert(!usb_diag_valid(0xc0, 1, 1, 96) && !usb_diag_valid(0xc0, 1, 0, 95));
+    assert(!usb_diag_valid(0xc0, 1, 0, 97) && !usb_diag_valid(0xc0, 2, 0, 96));
+    assert(!bridge_probe_handle_command(0xd1, 1, &diag, &diag_len));
+    assert(diag_len == 96 && !memcmp(diag, "WLD1", 4) && diag[28] == 186);
+    assert(bridge_probe_handle_command(0xd1, 2, &diag, &diag_len) == ESP_ERR_NOT_SUPPORTED);
+    assert(!diag && !diag_len);
     assert(!bridge_host_init() && !bridge_slave_init() && worker && registrations == 2);
     assert(exchange() == 3 && !out[1] && out[2] == 8 && !sends && !executions);
     assert(dap_link_error(0, out) == 2 && !out[0] && !out[1]);
