@@ -7,11 +7,16 @@
 #include <stdlib.h>
 
 #include "eub_abort.h"
+#include "status_led.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 void __attribute__((noreturn)) eub_abort(void)
 {
-    /* Plain abort(): the log line written by the caller is the only failure record.
-       The status LED is a separate feature (components/status_led) and is deliberately
-       not used to signal an abort. */
+    /* All callers are USB tasks. Give a running renderer time to show the fault. */
+#if CONFIG_BRIDGE_LED_ENABLE && CONFIG_BRIDGE_WS2812_GPIO >= 0
+    status_led_notify_fault();
+    vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
     abort();
 }

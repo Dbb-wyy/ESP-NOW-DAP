@@ -16,6 +16,8 @@
 
 #include "esp_log.h"
 #include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "bridge.h"
 #include "status_led.h"
@@ -36,7 +38,14 @@ void app_main(void)
     /* bridge_start() picks the transport for the compiled role (the target UART in
        wired/slave mode, the ESP-NOW link in the wireless modes), registers the USB
        callback table when the build has a USB side and starts the device. */
-    ESP_ERROR_CHECK(bridge_start());
+    esp_err_t err = bridge_start();
+    if (err != ESP_OK) {
+#if CONFIG_BRIDGE_LED_ENABLE && CONFIG_BRIDGE_WS2812_GPIO >= 0
+        status_led_notify_fault();
+        vTaskDelay(pdMS_TO_TICKS(1000));
+#endif
+        ESP_ERROR_CHECK(err);
+    }
 
     /* Startup is over: report how much heap is left. The single-core C3 has 400 KB of
        SRAM shared with the Wi-Fi stack, so this line is the cheapest way to notice that

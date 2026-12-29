@@ -56,6 +56,7 @@
 
 /* Sub types carried on WLINK_CHANNEL_SERIAL_CMD (the link frame envelope is private). */
 #define BRIDGE_SERCMD_LINE_CODING 0u   /*!< payload: uint32_t baud, little endian */
+#define BRIDGE_SERCMD_LED_SESSION 2u   /*!< LED-only DTR snapshot, never drive target pins */
 #define BRIDGE_SERCMD_LINE_STATE  1u   /*!< payload: {dtr, rts} */
 
 /*

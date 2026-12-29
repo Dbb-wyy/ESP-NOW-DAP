@@ -166,6 +166,11 @@ static void protocol(void)
         assert(wl_valid(&h) == (n == 4));
         h.sub = 1;
         assert(wl_valid(&h) == (n == 2));
+        h.sub = 2 | WL_RESUME;
+        assert(wl_valid(&h) == (n == 1));
+        h.role = WL_SLAVE;
+        assert(!wl_valid(&h));
+        h.role = WL_HOST;
         h.sub = 0;
     }
     wl_rate_t r = {.index = 3};
@@ -265,6 +270,7 @@ void bridge_dap_track_session(const uint8_t *data, size_t n) {}
 void bridge_on_link_serial(wlink_channel_t c, uint8_t s, wlink_ticket_t t, const uint8_t *p, size_t n) {}
 void status_led_set_link_ops(const status_led_link_ops_t *ops) {}
 void status_led_notify_activity(status_led_activity_t act) {}
+void status_led_notify_serial_session(bool active) {}
 const status_led_link_ops_t k_bridge_led_link_ops = {0};
 void debug_probe_swd_init_direct(void) {}
 esp_err_t wlink_init(wlink_role_t role) { return ESP_OK; }

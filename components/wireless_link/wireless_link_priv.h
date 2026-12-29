@@ -39,7 +39,8 @@ static inline bool wl_valid(const wl_header_t *h)
     case WL_SERIAL: return h->size > 0 && !(h->sub & ~WL_RESUME);
     case WL_CONTROL:
         return h->role == WL_HOST && (((h->sub & ~WL_RESUME) == 0 && h->size == 4) ||
-                                      ((h->sub & ~WL_RESUME) == 1 && h->size == 2));
+                                      ((h->sub & ~WL_RESUME) == 1 && h->size == 2) ||
+                                      ((h->sub & ~WL_RESUME) == 2 && h->size == 1));
     case WL_SERIAL_ACK: return !h->size;
     case WL_DAP: return h->size > 0 && h->size <= WL_DAP_LIMIT;
     default: return false;

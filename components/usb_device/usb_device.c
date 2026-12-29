@@ -151,8 +151,15 @@ uint8_t const *tud_descriptor_device_cb(void)
     return (uint8_t const *) &descriptor_config;
 }
 
+void tud_umount_cb(void)
+{
+    if (s_ops && s_ops->usb_closed) s_ops->usb_closed();
+}
+
 void tud_mount_cb(void)
 {
+    /* A bus reset can cause a fresh mount without a physical unplug. */
+    if (s_ops && s_ops->usb_closed) s_ops->usb_closed();
     ESP_LOGI(TAG, "Mounted");
 
     if (s_ops == NULL || s_ops->probe_init == NULL) {

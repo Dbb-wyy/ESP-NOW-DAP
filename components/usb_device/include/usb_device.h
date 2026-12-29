@@ -65,6 +65,7 @@ typedef struct usb_device_ops {
      * @brief Apply (or forward) a DTR/RTS change.
      */
     esp_err_t (*serial_set_line_state)(bool dtr, bool rts);
+    void (*usb_closed)(void);  /* Clear local indicators, never drive reset lines. */
 
     /**
      * @brief Initialise the debug probe path once the host is attached.

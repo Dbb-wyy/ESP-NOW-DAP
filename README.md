@@ -191,20 +191,22 @@ idf.py -p /dev/ttyACMx monitor
 
 ## 状态灯
 
-可选的一颗 WS2812（灯带上的第一颗也可以）用来显示桥在做什么，主机、从机与有线（wired）角色的活动判定标准完全一致：
+主机、从机与有线桥使用相同的 WS2812 配色。常亮表示会话打开，实际数据活动让亮度短暂升高 80 ms，连续流量最高每秒脉冲 5 次。
 
-| 状态 | 颜色 | 效果 |
+| 状态 | 颜色 RGB | 灯效 |
 | --- | --- | --- |
-| 无线角色：ESP-NOW 未连接 | 黄 255,180,0 | 闪 |
-| 有线角色：上电空闲 | 白 255,255,255 | 呼吸 |
-| SWD 与串口同时在用 | 紫 140,0,255 | 闪 |
-| SWD 调试会话中 | 蓝 0,80,255 | 闪 |
-| 串口有流量 | 绿 0,255,0 | 闪 |
-| 无线角色：已连接、空闲 | 青 0,180,180 | 呼吸 |
+| 桥启动失败或 USB 主动中止，灯任务仍运行 | 红 255,0,0 | 重启前快闪约 1 秒 |
+| 无线未连接 | 橙 255,80,0 | 慢闪 |
+| 无线通信异常增多 | 黄 255,255,0 | 每 2 秒双闪，其余时间显示工作模式 |
+| SWD 与串口同时打开 | 紫 180,0,255 | 常亮，活动时脉冲 |
+| SWD 会话 | 蓝 0,0,255 | 常亮，活动时脉冲 |
+| 串口会话 | 青 0,255,255 | 常亮，活动时脉冲 |
+| 无线已连接、空闲 | 绿 0,255,0 | 缓慢呼吸 |
+| 有线空闲 | 白 255,255,255 | 缓慢呼吸 |
 
-优先级从上往下：断开的黄色压过一切，「两路都在用」压过单路。无线角色上电后还没配对时看到的是黄闪，配对成功、两路都安静下来之后转成青呼吸；有线角色没有链路概念，上电即为白呼吸，有 SWD/串口活动时按上表切换。
+SWD 跟随 DAP Connect / Disconnect。串口跟随电脑 CDC 的 DTR。应用未拉高 DTR 时，电脑发送数据也会点亮串口状态，默认保持 1 秒。目标自行打印日志不会打开串口指示。DTR 由软件控制，灯色不能证明电脑应用已收到每一帧。
 
-蓝色看的是**调试会话**而不是某一条命令：CMSIS-DAP 的 Connect 命令打开它，Disconnect 命令关闭它。这样 target 停住时调试器可以几分钟不发一个包（你正在看代码），蓝灯照样亮着；退出调试器则立刻回落。串口没有会话概念，仍然是「最近有字节流过」。默认不设超时，只有 Disconnect 能结束蓝色会话；若你的调试器被强杀（来不及发 Disconnect），可以在同一菜单里给 SWD session timeout 填一个毫秒数做兜底，代价是真正空闲的会话也会在那么久之后结束。
+黄灯按本板约 1 秒内的计数增量判断。单播 MAC 失败、DAP 重传、串口重传中任一项达到 3 次，或出现 DAP 事务失败、串口帧过期，即提示约 4 秒。断链时优先显示橙色。两板的发送情况可能不同。
 
 板级默认值里已经配好：ESP32-S3 用 GPIO48、ESP32-C6 用 GPIO8（都是 devkit 板载的那颗 RGB 灯），亮度 16，三个角色通用；ESP32-C3 的默认配置不启用（引脚保持 -1），其他板子同理。要改就在：
 
@@ -217,9 +219,10 @@ END-config -> Pin configuration -> Status LED
 
 引脚填 `-1` 等于关灯：LED 引脚因板而异，填错的数字会去驱动别的功能脚。
 填成已经分配给 UART、BOOT/RST 或 SWD 的引脚会被 `status_led_init()` 拒绝并打日志，桥本身照常工作。
-其余观感参数（整体亮度、活动保持时间、闪烁周期与亮占比、呼吸周期与最暗百分比、呼吸 gamma）都在同一个菜单里，可按实际板子调；链路判定超时在 `END-config -> Wireless link -> Peer timeout`。
-呼吸曲线默认 gamma 2.2（`Breathing gamma (x100)` = 220），作用是把线性三角波换成视觉上等速的亮度变化；不想要就填 100 回到线性，觉得低端太暗就调到 150 左右。
-亮度决定可用级数：青在 brightness 64 时整个呼吸只有 0..45 共 46 个码，直接四舍五入会出现肉眼可见的台阶，所以渲染器做逐帧抖动，把台阶摊成占空比。但抖动本身在级数太少时会变成几赫兹的闪烁（brightness 8 时一个码就是峰值的 17%），所以峰值不足 16 个码时会自动退回四舍五入（默认的 brightness 16 属于这一档，呼吸是 11 级微台阶、不闪烁）。也就是说极低亮度下「台阶」和「闪烁」只能二选一——想两样都没有，请把 `Overall brightness` 提到 32 以上（1 个码 ≤ 4%）。
+非空闲状态亮度、活动保持时间、闪烁周期和亮占比可在同一菜单调整。
+空闲时以 100 Hz 采样余弦曲线，默认每 1500 ms 完成一轮，WS2812 有效通道的码值在 2–24 之间取整。
+周期和码值上下限也可在同一菜单调整。已有 sdkconfig 中保存的周期会优先于新默认值。
+链路判定超时在 `END-config -> Wireless link -> Peer timeout`。
 驱动使用托管组件 `espressif/led_strip`（RMT 后端），由组件管理器自动拉取。
 
 wired 角色同样支持状态灯（默认随 `sdkconfig.defaults.esp32s3` 用 GPIO48）：它不采样 ESP-NOW 链路，空闲时呼吸白色，SWD/串口活动与无线角色一致；源码里由 `status_led_set_local(true)` 声明。
@@ -433,19 +436,9 @@ For reference, a wired ST-Link on the same STM32F103 typically reaches 20–50 K
 
 ## Status LED
 
-An optional WS2812 (the first LED of a strip is fine) reports what the bridge is doing. The host and the slave use exactly the same rules:
+The WS2812 breathes green when the radio is connected and idle, or white for a wired bridge. Orange slow blinking means disconnected. Blue indicates an SWD session, cyan a serial session, and violet both. Activity raises brightness for 80 ms at up to 5 Hz. SWD follows DAP Connect/Disconnect. CDC DTR indicates a serial session, with a one-second fallback for PC writes. Unsolicited target logs alone leave the session closed.
 
-| State | Colour | Effect |
-| --- | --- | --- |
-| ESP-NOW link down | yellow 255,180,0 | flashing |
-| SWD and serial both in use | violet 140,0,255 | flashing |
-| SWD debug session open | blue 0,80,255 | flashing |
-| serial traffic | green 0,255,60 | flashing |
-| link up, idle | cyan 0,180,180 | breathing |
-
-The table is also the priority order: "down" outranks everything and "both busy" outranks a single stream. So right after power-up, before the pair exists, the LED flashes yellow; once the peer is found and the link falls quiet it settles into the cyan breathing.
-
-Blue is a **debug session**, not one command: the CMSIS-DAP Connect command opens it and Disconnect closes it, so a debugger sitting on a halted target can send nothing for minutes while the LED stays blue, and quitting the debugger drops the colour immediately. Serial has no session concept and stays "bytes seen recently". No timeout is set by default: only Disconnect ends a blue session. If your debugger gets killed before it can send Disconnect, set a millisecond value in `SWD session timeout` in the same menu as a safety net — at the cost of ending a genuinely idle session after that much silence.
+Two yellow flashes every two seconds overlay the current mode for four seconds after a DAP failure, serial expiry, or three MAC failures, DAP retries or serial retries in a one-second sample. Each end measures its own counters. A disconnected link takes precedence. If rendering is still available, bridge startup failure or a fatal USB abort triggers rapid red blinking before restart.
 
 The board defaults already configure it: GPIO48 on the ESP32-S3 and GPIO8 on the ESP32-C6 (the RGB LED each devkit carries) at brightness 16; the ESP32-C3 defaults leave it off with the pin at -1, as does every other board. To change it:
 
@@ -458,22 +451,12 @@ END-config -> Pin configuration -> Status LED
 
 Leaving the pin at `-1` drives nothing: the LED pin is a per-board choice and a wrong number would drive a pin that carries something else. A pin that
 is already used by the UART, BOOT/RST or SWD is rejected by `status_led_init()` with a log line,
-and the bridge keeps running. Brightness, the activity window, the blink period and duty, the
-breathing period and floor, and the breathing gamma are all in the same menu; the link timeout
-lives in `END-config -> Wireless link -> Peer timeout`. The breathing curve defaults to gamma 2.2
-(`Breathing gamma (x100)` = 220), which turns the linear triangle into an even-looking brightness
-ramp; 100 gives the old linear one back, and 150 or so is a gentler compromise. Brightness sets
-how many codes the breath can use: cyan spans 0..45 at brightness 64, so plain rounding would show
-visible steps, and the renderer dithers them into a duty cycle frame by frame. Dithering has its
-own artefact when the codes run out - at brightness 8 one code is 17% of the peak and the pulses
-become a few-hertz flicker - so it falls back to rounding below a peak of 16 codes (the shipped
-brightness of 16 lands in that band: 11 levels, small steps, no flicker). At such a low brightness
-"steps" and "flicker" are the only two choices; for neither, set `Overall brightness` to 32 or
-more (one code is then at most 4%). The driver is the managed component
-`espressif/led_strip` (RMT backend), fetched by the component manager.
-
-The wired role has no status LED: the option is behind `depends on !BRIDGE_ROLE_WIRED`, so it
-is only available to the two wireless roles.
+and the bridge keeps running. Non-idle brightness, the activity window, and blink timing can
+be adjusted in the same menu. The idle cosine curve is sampled at 100 Hz. It defaults to a 1500 ms
+cycle, rounded to WS2812 codes 2–24 on each active channel. The period and both code limits can
+be adjusted in the same menu. Existing sdkconfig files can override the new default period.
+The link timeout is under `END-config -> Wireless link -> Peer timeout`.
+The LED uses the managed `espressif/led_strip` component (RMT backend).
 
 ## License
 

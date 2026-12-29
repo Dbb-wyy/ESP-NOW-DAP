@@ -12,6 +12,7 @@
  */
 
 #include <inttypes.h>
+#include <stdatomic.h>
 #include <string.h>
 
 #include "sdkconfig.h"
@@ -187,6 +188,7 @@ esp_err_t bridge_local_target_start(void)
  */
 const status_led_link_ops_t k_bridge_led_link_ops = {
     .link_up = wlink_link_up,
+    .link_weak = wlink_link_weak,
 };
 
 void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t ticket,
@@ -195,15 +197,44 @@ void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t 
     (void)channel;
     (void)sub;
     if (ticket.generation != wlink_generation()) return;
-    status_led_notify_activity(STATUS_LED_ACT_SERIAL);
-
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
     usb_device_target_data_received(payload, len);
 #else
-    target_uart_send(payload, len);
+    if (target_uart_send(payload, len) == ESP_OK && len)
+        status_led_notify_activity(STATUS_LED_ACT_DOWNLINK);
 #endif
 }
 
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+static atomic_bool cdc_dtr, resync_led;
+#endif
+
+static void bridge_peer_confirmed(uint32_t gen, unsigned expired)
+{
+    static uint32_t previous;
+    bool changed = previous != gen;
+    if (changed) {
+        previous = gen;
+        status_led_notify_swd_session(false);
+    }
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    static unsigned last_expired;
+    bool refresh = atomic_exchange(&resync_led, false) || expired != last_expired;
+    last_expired = expired;
+    const uint8_t dtr = atomic_load(&cdc_dtr);
+    /* A normal DTR edge travels with LINE_STATE. Repair missing edges without
+       replaying BOOT/RST, including a port opened before the slave booted. */
+    if (refresh || (changed && dtr)) {
+        esp_err_t err = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LED_SESSION,
+                                          &dtr, sizeof(dtr));
+        /* A concurrent USB edge may have queued a newer value before ours. */
+        if (err != ESP_OK || dtr != atomic_load(&cdc_dtr)) resync_led = true;
+    }
+#else
+    (void)expired;
+    if (changed) status_led_notify_serial_session(false);
+#endif
+}
 #endif /* BRIDGE_WIRELESS */
 
 /* ================================================================ USB uplink */
@@ -212,7 +243,7 @@ void bridge_on_link_serial(wlink_channel_t channel, uint8_t sub, wlink_ticket_t 
 
 esp_err_t bridge_serial_send(const uint8_t *data, size_t len)
 {
-    status_led_notify_activity(STATUS_LED_ACT_SERIAL);
+    if (len) status_led_notify_activity(STATUS_LED_ACT_DOWNLINK);
 
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
     if (!wlink_peer_ready()) {
@@ -241,16 +272,31 @@ esp_err_t bridge_serial_set_baudrate(uint32_t baud)
 #endif
 }
 
+static void bridge_usb_closed(void)
+{
+    status_led_notify_swd_session(false);
+    status_led_notify_serial_session(false);
+#if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    if (atomic_exchange(&cdc_dtr, false)) resync_led = true;
+#endif
+}
+
 esp_err_t bridge_serial_set_line_state(bool dtr, bool rts)
 {
+    status_led_notify_serial_session(dtr);
 #if BRIDGE_ROLE_ID == BRIDGE_ROLE_HOST_ID
+    cdc_dtr = dtr;
     const uint8_t payload[2] = { dtr ? 1 : 0, rts ? 1 : 0 };
 
     if (!wlink_peer_ready()) {
+        resync_led = true;
         ESP_LOGD(TAG, "No peer yet, DTR/RTS not forwarded");
         return ESP_OK;
     }
-    return wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE, payload, sizeof(payload));
+    esp_err_t err = wlink_send_serial(WLINK_CHANNEL_SERIAL_CMD, BRIDGE_SERCMD_LINE_STATE,
+                                      payload, sizeof(payload));
+    if (err != ESP_OK) resync_led = true;
+    return err;
 #else
     return bridge_apply_line_state(dtr, rts);
 #endif
@@ -262,6 +308,7 @@ esp_err_t bridge_serial_set_line_state(bool dtr, bool rts)
  * do; the probe callbacks are the same entry points the vendor bulk path uses.
  */
 static const usb_device_ops_t k_bridge_usb_ops = {
+    .usb_closed = bridge_usb_closed,
     .serial_send = bridge_serial_send,
     .serial_set_baudrate = bridge_serial_set_baudrate,
     .serial_set_line_state = bridge_serial_set_line_state,
@@ -341,7 +388,9 @@ void bridge_probe_handle_esp32_tdi_bootstrapping(bool rebooting)
 esp_err_t bridge_start(void)
 {
     esp_err_t err = ESP_OK;
-
+#if BRIDGE_WIRELESS
+    wlink_set_peer_observer(bridge_peer_confirmed);
+#endif
 #if BRIDGE_HAS_USB
     err = usb_device_register_ops(&k_bridge_usb_ops);
     if (err != ESP_OK) {

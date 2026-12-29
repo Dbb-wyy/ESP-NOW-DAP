@@ -142,12 +142,13 @@ menu "END-config"
                 bool "Enable the WS2812 status LED"
                 default y
                 help
-                    Enables the addressable (WS2812) status LED, which reports the state
-                    of the bridge. In the wireless roles it breathes cyan while the
-                    ESP-NOW link is up and flashes amber while it is down; the wired role
-                    has no link to report and instead breathes white until traffic takes
-                    over. In every role SWD activity flashes blue, serial activity
-                    flashes green and both at once flash violet.
+                    Enables the addressable (WS2812) status LED. A fatal fault blinks
+                    red quickly. A disconnected wireless link blinks orange slowly.
+                    A weak wireless link overlays a yellow double flash on its normal
+                    indication. At idle, wireless breathes green and wired breathes
+                    white. SWD sessions show dim blue, UART sessions dim cyan and both
+                    together dim violet. Actual data pulses the session color brighter,
+                    at most five times per second.
 
                     While disabled there is no LED pin at all: the pin option below is
                     not offered, no pin is configured, driven or reset, and the LED
@@ -180,36 +181,24 @@ menu "END-config"
                     closer to 5 V to behave.
 
             config BRIDGE_LED_BRIGHTNESS
-                int "Overall brightness (0-255)"
+                int "Non-idle brightness (0-255)"
                 range 0 255
                 default 16
                 depends on BRIDGE_LED_ENABLE
                 help
-                    Ceiling applied to every colour. 16 is a deliberately conservative
-                    starting point: a WS2812 at full brightness is uncomfortably bright
-                    for a status indicator and draws a lot of current.
-
-                    It is also the number of codes the breath can use: cyan spans 0..45
-                    codes at 64, 0..22 at 32, 0..11 at 16 and only 0..5 at 8. Very low
-                    values leave so few levels that the ramp either steps or, once
-                    dithered, pulses at a few hertz; below about 16 codes the renderer
-                    stops dithering and shows the steps, so 32 and up is the smooth end.
+                    Ceiling applied to session colors, activity pulses, and warning
+                    and fault flashes. 16 is a deliberately conservative starting
+                    point for a WS2812 status indicator.
 
             config BRIDGE_LED_ACT_WINDOW_MS
-                int "Activity window (ms)"
+                int "UART fallback session window (ms)"
                 range 50 5000
                 default 1000
                 depends on BRIDGE_LED_ENABLE
                 help
-                    How long a single SWD packet or serial burst keeps its colour on
-                    screen. OpenOCD can leave gaps of a few hundred milliseconds between
-                    commands while stepping, so a window that is too short makes the LED
-                    fall back to the idle colour in the middle of a session.
-
-                    This is also the refresh rate of the state machine: the renderer
-                    samples the state once every half window and only then decides
-                    which colour and movement apply. Shorter window, snappier state
-                    changes; longer window, the colour lingers after traffic stops.
+                    How long a PC-to-target serial burst keeps the UART session color
+                    visible when the PC application has not asserted DTR. Data from
+                    the target can pulse an open session.
 
             config BRIDGE_LED_SESSION_TIMEOUT_MS
                 int "SWD session timeout (ms, 0 = only Disconnect ends it)"
@@ -229,16 +218,15 @@ menu "END-config"
                     silence.
 
             config BRIDGE_LED_BLINK_PERIOD_MS
-                int "Blink period (ms)"
+                int "Disconnected link blink period (ms)"
                 range 100 10000
                 default 1000
                 depends on BRIDGE_LED_ENABLE
                 help
-                    Length of one on/off cycle for the flashing states (link down, SWD
-                    activity, serial activity, both).
+                    Length of one on/off cycle for the orange disconnected indication.
 
             config BRIDGE_LED_BLINK_ON_MS
-                int "Blink on-time (ms)"
+                int "Disconnected link blink on-time (ms)"
                 range 10 10000
                 default 500
                 depends on BRIDGE_LED_ENABLE
@@ -249,35 +237,27 @@ menu "END-config"
             config BRIDGE_LED_BREATH_PERIOD_MS
                 int "Breathing period (ms)"
                 range 500 20000
-                default 1000
+                default 1500
                 depends on BRIDGE_LED_ENABLE
                 help
-                    Length of one full fade down and back up for the idle state.
+                    Length of one full fade up and back down for the idle state.
 
-            config BRIDGE_LED_BREATH_MIN_PCT
-                int "Breathing minimum brightness (%)"
-                range 0 100
-                default 0
+            config BRIDGE_LED_BREATH_MIN_CODE
+                int "Breathing minimum WS2812 channel code"
+                range 0 BRIDGE_LED_BREATH_MAX_CODE
+                default 2
                 depends on BRIDGE_LED_ENABLE
                 help
-                    Brightness at the darkest point of the breath, as a percentage of
-                    full scale; the global brightness is applied on top of it. 0 lets the
-                    LED go fully dark each cycle.
+                    WS2812 channel code at the darkest point of the idle cycle.
+                    0 lets the LED go fully dark each cycle.
 
-            config BRIDGE_LED_GAMMA_X100
-                int "Breathing gamma (x100)"
-                range 100 400
-                default 220
+            config BRIDGE_LED_BREATH_MAX_CODE
+                int "Breathing maximum WS2812 channel code"
+                range 0 255
+                default 24
                 depends on BRIDGE_LED_ENABLE
                 help
-                    Power law applied to the 0..255 level before it reaches the strip,
-                    given as a hundredth: 220 is gamma 2.2. A WS2812 driven straight from
-                    a linear ramp looks like it jumps near the bottom and stands still
-                    near the top, because the eye is roughly a 2.2 power law; the curve
-                    here compensates for that. 100 is the old linear ramp, for comparison.
-
-                    The 256 entry lookup table is built once at init, so trying a value
-                    costs nothing at run time.
+                    WS2812 channel code at the brightest point of the idle cycle.
 
         endmenu
 

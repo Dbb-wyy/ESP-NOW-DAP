@@ -100,7 +100,10 @@ static void bridge_on_link_sercmd(wlink_channel_t channel, uint8_t sub, wlink_ti
         }
     } else if (sub == BRIDGE_SERCMD_LINE_STATE && len >= 2) {
         /* The BOOT/RST pins are on this side, so the mapping happens here. */
+        status_led_notify_serial_session(payload[0] != 0);
         bridge_apply_line_state(payload[0] != 0, payload[1] != 0);
+    } else if (sub == BRIDGE_SERCMD_LED_SESSION && len == 1) {
+        status_led_notify_serial_session(payload[0] != 0);
     }
 }
 

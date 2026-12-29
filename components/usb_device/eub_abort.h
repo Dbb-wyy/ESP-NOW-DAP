@@ -9,10 +9,8 @@
 /*
  * Fatal error handling for the USB and serial bridges.
  *
- * The bridge has no user interface to report a fault through, so the only record is
- * the log line the caller prints right before giving up; eub_abort() just stops the
- * image. Every caller lives in components/usb_device, so the helper moved here with
- * the USB stack.
+ * USB task callers log the fault first. A running status LED can show the
+ * fault briefly before aborting. Never call from an interrupt.
  */
 
 #define GET_BYTE(n, b)  (((n) >> ((b) * 8)) & 0xFF)

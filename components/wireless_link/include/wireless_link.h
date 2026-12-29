@@ -22,6 +22,10 @@ esp_err_t wlink_register_rx(wlink_channel_t channel, wlink_rx_cb_t cb);
 uint32_t wlink_generation(void);
 bool wlink_peer_ready(void);
 bool wlink_link_up(void);
+/* LED task only. Samples counter deltas without resetting diagnostic totals. */
+bool wlink_link_weak(void);
+/* Called by the link task upon authenticated peer confirmation. */
+void wlink_set_peer_observer(void (*observer)(uint32_t generation, unsigned expired));
 /* Called synchronously, immediately before handing a frame to Wi-Fi. */
 typedef struct { bool (*current)(uint32_t); uint32_t token; } wlink_guard_t;
 esp_err_t wlink_send_dap(wlink_ticket_t ticket, const uint8_t *payload, size_t len,

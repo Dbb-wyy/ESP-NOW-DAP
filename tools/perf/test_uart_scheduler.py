@@ -159,6 +159,23 @@ int main(void) {
     assert(submits == 9 && sent[8].id == 1 && sent[8].size == 32);
     finished = true;
     assert(!sem_post(&resume) && !pthread_join(worker, NULL));
+    /* Same cumulative counters used for diagnostics; polling never resets them. */
+    assert(!wlink_link_weak());
+    mac_fail += 2;
+    clock_ms += 1000;
+    assert(!wlink_link_weak());
+    retransmits += 3;
+    clock_ms += 1000;
+    assert(wlink_link_weak());
+    clock_ms += 3999;
+    assert(wlink_link_weak());
+    clock_ms++;
+    assert(!wlink_link_weak());
+    serial_timeout++;
+    clock_ms += 1000;
+    assert(wlink_link_weak());
+    generation++;
+    assert(!wlink_link_weak());
     puts("PASS UART scheduler: lock/idle wake, DAP, ACK priority, RX full, retry, timeout, reboot");
 }
 """

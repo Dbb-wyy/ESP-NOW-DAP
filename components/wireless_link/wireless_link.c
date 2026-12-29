@@ -42,6 +42,7 @@ static atomic_uint mac_ok, mac_fail, rejected, rx_drop, tx_fail;
 static atomic_uint dap_ok, dap_fail, retransmits, slowest, uart_drop;
 static atomic_int rssi, beacon_rssi;
 static uint32_t serial_last;
+static atomic_uint expired_line_state;
 static atomic_uint serial_retry, serial_timeout, serial_duplicate, serial_rx_busy;
 static atomic_uint serial_full, serial_stale, serial_exhausted, serial_unhandled;
 static atomic_uint serial_unsent_bytes, serial_unknown_bytes;
@@ -84,6 +85,41 @@ bool wlink_link_up(void)
     uint32_t live = atomic_load(&ready_generation);
     uint32_t stamp = atomic_load(&last_live);
     return wl_live(live, now_ms(), stamp, CONFIG_WLINK_PEER_TIMEOUT_MS);
+}
+
+bool wlink_link_weak(void)
+{
+    /* One reader (the LED task). Never take the transmit lock or reset counters. */
+    static unsigned last_mac, last_dap, last_uart, last_fail;
+    static uint32_t sampled, warning, previous_generation;
+    static bool weak;
+    uint32_t now = now_ms(), gen = wlink_generation();
+    if (gen != previous_generation || now - sampled >= 1000) {
+        unsigned mac = mac_fail, dap = retransmits, uart = serial_retry;
+        unsigned failures = dap_fail + serial_timeout;
+        if (gen != previous_generation) {
+            weak = false;
+            previous_generation = gen;
+        } else if (mac - last_mac >= 3 || dap - last_dap >= 3 ||
+                   uart - last_uart >= 3 || failures != last_fail) {
+            weak = true;
+            warning = now;
+        }
+        sampled = now;
+        last_mac = mac;
+        last_dap = dap;
+        last_uart = uart;
+        last_fail = failures;
+    }
+    if (weak && now - warning >= 4000) weak = false;
+    return weak;
+}
+
+/* Installed once before starting the radio. */
+static void (*peer_observer)(uint32_t, unsigned);
+void wlink_set_peer_observer(void (*observer)(uint32_t, unsigned))
+{
+    peer_observer = observer;
 }
 
 static unsigned initial_rate(void)
@@ -264,7 +300,10 @@ static void serial_sender(void *arg)
         if (xQueueReceive(serial_ack_tx, &ack, 0) && ack.generation == gen)
             pending = ack;
         while (w.count && uart_expired(uart_at(&w, 0), now)) {
-            serial_discard(uart_at(&w, 0));
+            const uart_slot_t *head = uart_at(&w, 0);
+            if (head->type == WL_CONTROL && (head->sub & ~WL_RESUME) == 1)
+                expired_line_state++;
+            serial_discard(head);
             serial_timeout++;
             uart_abandon_head(&w);
         }
@@ -405,6 +444,8 @@ static void dispatch(const rx_frame_t *rx)
         }
         xSemaphoreGive(tx_lock);
         wake_serial(&need_lock);
+        if (accepted && session.confirmed && peer_observer)
+            peer_observer(wlink_generation(), expired_line_state);
         if (accepted && changed) {
             xTaskNotifyGive(serial_task);
             /* Prompt another challenge now that we can answer with READY. */
