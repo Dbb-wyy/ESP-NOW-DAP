@@ -19,6 +19,9 @@ import serial
 MAGIC = b"\xa5\x5a"
 FRAME = 32
 BAUD = 115200
+SERIAL_READ_TIMEOUT = .002
+WAVE_MIN_HZ = 28
+WAVE_MAX_HZ = 32
 NS_PER_SECOND = 1_000_000_000
 NS_PER_MS = 1_000_000
 SEQUENCE_MODULUS = 1 << 32
@@ -30,6 +33,7 @@ DEMO_MODES = {"idle": 0, "uart": 1, "swd": 2, "mixed": 3, "wave": 4, "mixed-wave
 DEMO_ECHO = {"uart", "mixed"}
 DEMO_WAVE = {"wave", "mixed-wave"}
 DEMO_SWD = {"swd", "mixed", "mixed-wave"}
+STREAM_COVERAGE_MODES = DEMO_WAVE | {"mixed"}
 DEMO_SYMBOLS = ("stress_stats", "demo_mode", "demo_active")
 DEMO_ELF = Path(__file__).resolve().parents[2] / "firmware_test/stm32f103/build/demo.elf"
 
@@ -263,17 +267,50 @@ def read_stats(args, out):
     return (), {}
 
 
+def stream_receive_timing(received, seconds, mode, swd_start, swd_end):
+    # Allow one frame interval at each edge, plus UART serialization (8N1),
+    # the target UART event task's 10 ms delay and the host's read timeout.
+    frame_period = 1 / WAVE_MIN_HZ if mode in DEMO_WAVE else .010
+    jitter = frame_period + FRAME * 10 / BAUD + .010 + SERIAL_READ_TIMEOUT
+    first = received[0] if received else None
+    last = received[-1] if received else None
+    coverage = last - first if received else 0
+    max_gap = max((right - left for left, right in zip(received, received[1:])), default=0)
+    # A gap may use the allowance on either side of an expected receive time.
+    metrics = dict(stream_first_rx_seconds=first, stream_last_rx_seconds=last,
+                   stream_rx_coverage_seconds=coverage, stream_rx_max_gap_seconds=max_gap,
+                   stream_rx_edge_tolerance_seconds=jitter,
+                   stream_rx_coverage_ok=(coverage > 0 and first <= jitter
+                                          and seconds - last <= jitter and max_gap <= 2 * jitter))
+    if mode in DEMO_SWD:
+        end = min(seconds, swd_end) if swd_end is not None else None
+        overlapping = []
+        if swd_start is not None and end is not None:
+            overlapping = [sample for sample in received if swd_start <= sample <= end]
+        metrics.update(stream_swd_overlap_seconds=(overlapping[-1] - overlapping[0]
+                                                   if overlapping else 0),
+                       stream_swd_overlap_ok=(bool(overlapping)
+                                              and overlapping[0] - swd_start <= jitter
+                                              and end - overlapping[-1] <= jitter))
+    return metrics
+
+
 def capture(args, out):
     mode = getattr(args, "mode", None)
     sends = mode is None or mode in DEMO_ECHO
     decoder = FrameDecoder(wave=mode in DEMO_WAVE)
+    stream_samples = None
+    if mode in STREAM_COVERAGE_MODES:
+        stream_samples = decoder.wave_samples if decoder.wave else decoder.stream
+    stream_received = []
     all_bytes = bytearray()
     sent = slot = 0
     swd = swd_start = swd_end = None
     swd_timed_out = False
     uart = None
     if sends or mode in DEMO_WAVE:
-        uart = serial.Serial(port=None, baudrate=BAUD, timeout=.002, write_timeout=.3, exclusive=True)
+        uart = serial.Serial(port=None, baudrate=BAUD, timeout=SERIAL_READ_TIMEOUT,
+                             write_timeout=.3, exclusive=True)
         uart.port = args.port
         uart.dtr = True
         uart.rts = False
@@ -311,7 +348,16 @@ def capture(args, out):
                 if uart is not None:
                     chunk = uart.read(uart.in_waiting or 1)
                     all_bytes.extend(chunk)
+                    if stream_samples is None or not chunk:
+                        decoder.feed(chunk)
+                        continue
+                    arrived = time.monotonic_ns()
+                    before = len(stream_samples)
                     decoder.feed(chunk)
+                    # A read batch has one PC receipt timestamp, including frames
+                    # completed by combining this read with a previous fragment.
+                    if arrived <= send_end and len(stream_samples) > before:
+                        stream_received.append((arrived - start) / NS_PER_SECOND)
                 else:
                     time.sleep(max(0, min(.01, (capture_end - now) / NS_PER_SECOND)))
 
@@ -328,6 +374,8 @@ def capture(args, out):
     swd_timing = dict(swd_start_seconds=swd_start, swd_end_seconds=swd_end,
                       swd_within_send_window=(swd_end <= args.seconds) if swd_end is not None else None,
                       swd_timed_out=swd_timed_out)
+    if mode in STREAM_COVERAGE_MODES:
+        swd_timing.update(stream_receive_timing(stream_received, args.seconds, mode, swd_start, swd_end))
     return decoder, sent, send_slots, swd, swd_timing
 
 
@@ -346,12 +394,17 @@ def integrity_issues(result, expected=None):
             issues.append("no_traffic")
     elif mode in DEMO_WAVE:
         rate = result["wave_rate_hz"]
-        if rate is None or not 28 <= rate <= 32:
+        if rate is None or not WAVE_MIN_HZ <= rate <= WAVE_MAX_HZ:
             issues.append("wave_rate")
         if counts.get("echo_started"):
             issues.append("unexpected_echo")
     elif any(counts.values()):
         issues.append("unexpected_uart_traffic")
+    if mode in STREAM_COVERAGE_MODES:
+        if not result.get("stream_rx_coverage_ok"):
+            issues.append("stream_rx_coverage")
+        if mode in DEMO_SWD and not result.get("stream_swd_overlap_ok"):
+            issues.append("stream_swd_overlap")
     if mode is not None and result["unframed_bytes"]:
         issues.append("unframed_uart")
     if counts.get("down_valid") != result["sent"]:

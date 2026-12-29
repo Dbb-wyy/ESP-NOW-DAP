@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 from pathlib import Path
 import struct
 import sys
@@ -16,6 +19,11 @@ def packet(kind, sequence, fill=None):
     return body + struct.pack("<H", stress.binascii.crc_hqx(body, 0xffff))
 
 
+def wave_packet(sequence, target_ms):
+    body = stress.MAGIC + b"\x04" + struct.pack("<IIH", sequence, target_ms, 2400) + b"\x21" * 17
+    return body + struct.pack("<H", stress.binascii.crc_hqx(body, 0xffff))
+
+
 class FrameDecoderTests(unittest.TestCase):
     def test_chunked_stream_and_echo_with_noise(self):
         decoder = stress.FrameDecoder()
@@ -28,9 +36,8 @@ class FrameDecoderTests(unittest.TestCase):
         self.assertEqual(decoder.buffer, stress.MAGIC[:1])
 
     def test_wave_accepts_little_endian_fields_and_checks_fill(self):
-        body = stress.MAGIC + b"\x04" + struct.pack("<IIH", 300, 10000, 2400) + b"\x21" * 17
-        valid = body + struct.pack("<H", stress.binascii.crc_hqx(body, 0xffff))
-        invalid = body[:-1] + b"\x00"
+        valid = wave_packet(300, 10000)
+        invalid = valid[:-3] + b"\x00"
         invalid += struct.pack("<H", stress.binascii.crc_hqx(invalid, 0xffff))
         decoder = stress.FrameDecoder(wave=True)
         decoder.feed(valid[:11])
@@ -118,6 +125,52 @@ class IntegrityTests(unittest.TestCase):
         self.assertIn("swd_hash", stress.integrity_issues(result, "bad"))
 
 
+    def wave_result(self, received, *, swd_start=None, swd_end=None):
+        seconds = 20
+        mode = "wave" if swd_start is None else "mixed-wave"
+        reads = 0 if mode == "wave" else 8
+        # A short, uninterrupted sequence can still report an exact 30 Hz target rate.
+        counters = {"down_valid": 0, "stream_started": 610}
+        return dict(sent=0, send_slots_missed=0,
+                    **stress.checked_stream_metrics(list(range(len(received))), counters),
+                    **stress.echo_metrics([], 0), bad_frames=0, unframed_bytes=0,
+                    wave_rate_hz=30, target_counters_named=counters,
+                    profile={"mode": mode, "seconds": seconds, "reads": reads},
+                    blocks=reads, swd_rc=0, hashes=["abc"] if reads else [],
+                    swd_within_send_window=swd_end is not None and swd_end <= seconds,
+                    **stress.stream_receive_timing(received, seconds, mode, swd_start, swd_end))
+
+    def test_short_continuous_wave_fails_requested_coverage(self):
+        result = self.wave_result([7, 7 + 1 / 30, 7 + 2 / 30])
+        self.assertEqual(result["stream_gaps"], 0)
+        self.assertEqual(stress.integrity_issues(result), ["stream_rx_coverage"])
+
+    def test_wave_silence_between_early_and_late_batches_fails_coverage(self):
+        result = self.wave_result([.02, .05, 19.95, 19.98])
+        self.assertGreater(result["stream_rx_coverage_seconds"], 19.9)
+        self.assertEqual(stress.integrity_issues(result), ["stream_rx_coverage"])
+
+    def test_wave_covers_measurement_and_actual_swd_interval(self):
+        received = [.02 + index / 30 for index in range(600)]
+        result = self.wave_result(received, swd_start=.012, swd_end=6.4)
+        self.assertEqual(stress.integrity_issues(result, "abc"), [])
+        self.assertAlmostEqual(result["stream_first_rx_seconds"], .02)
+        self.assertAlmostEqual(result["stream_last_rx_seconds"], 19.9866666667)
+        self.assertAlmostEqual(result["stream_swd_overlap_seconds"], 191 / 30)
+
+    def test_swd_completion_does_not_imply_overlap_with_received_wave(self):
+        received = [8 + index / 30 for index in range(360)]
+        result = self.wave_result(received, swd_start=.012, swd_end=6.4)
+        self.assertEqual(result["stream_swd_overlap_seconds"], 0)
+        self.assertEqual(stress.integrity_issues(result), ["stream_rx_coverage", "stream_swd_overlap"])
+
+    def test_wave_coverage_does_not_extend_swd_window(self):
+        received = [.02 + index / 30 for index in range(600)]
+        result = self.wave_result(received, swd_start=.012, swd_end=20.2)
+        self.assertTrue(result["stream_swd_overlap_ok"])
+        self.assertEqual(stress.integrity_issues(result), ["swd_window"])
+
+
 class DemoModeTests(unittest.TestCase):
     def test_mode_transition_checks_image_and_waits_for_both_acknowledgments(self):
         args = SimpleNamespace(elf=Path("/test firmware/demo.elf"),
@@ -150,6 +203,28 @@ class DemoModeTests(unittest.TestCase):
                     stress.main()
         self.assertEqual(set_mode.call_args.args[2:], (0, "quiet.log"))
 
+    def test_strict_wave_rejects_short_capture_at_correct_target_rate(self):
+        decoder = stress.FrameDecoder(wave=True)
+        for sequence, target_ms in enumerate((0, 33, 67, 100)):
+            decoder.feed(wave_packet(sequence, target_ms))
+        timing = stress.stream_receive_timing([1, 1.033, 1.067, 1.1], 20, "wave", None, None)
+        with tempfile.TemporaryDirectory() as out:
+            output = Path(out) / "capture"
+            argv = ["uart_stress.py", "unused", str(output), "--mode", "wave", "--strict"]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(stress, "demo_symbols", return_value={"stress_stats": "0x200001a8"}), \
+                    patch.object(stress, "capture", return_value=(decoder, 0, 0, None, timing)), \
+                    patch.object(stress, "read_stats", return_value=((610, 0), {"stream_started": 610,
+                                                                               "down_valid": 0})), \
+                    patch.object(stress, "set_demo_mode"), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exit_error:
+                    stress.main()
+
+            self.assertEqual(exit_error.exception.code, 2)
+            result = json.loads((output / "result.json").read_text())
+            self.assertEqual(result["wave_rate_hz"], 30)
+            self.assertEqual(result["integrity_issues"], ["stream_rx_coverage"])
+
     def test_wave_csv_and_rate_across_timestamp_wrap(self):
         samples = [(0, 0xffffffec, 600), (1, 13, 640), (2, 47, 680)]
         with tempfile.TemporaryDirectory() as out:
@@ -180,6 +255,34 @@ class CaptureTests(unittest.TestCase):
         serial.write.assert_not_called()
         self.assertEqual(set_mode.call_args.args[2:], (4, "mode.log"))
 
+
+    def test_coverage_timestamps_only_valid_wave_frames_in_measurement_window(self):
+        now = 0
+        first = wave_packet(0, 0)
+        bad = bytearray(wave_packet(3, 100))
+        bad[-1] ^= 1
+        reads = iter([(2, first[:10]), (16, first[10:]), (49, wave_packet(1, 33)),
+                      (82, wave_packet(2, 66)), (96, bad), (105, wave_packet(3, 100)), (130, b"")])
+
+        def read(_size):
+            nonlocal now
+            now, data = next(reads)
+            return data
+
+        args = SimpleNamespace(mode="wave", port="unused", seconds=.1, period_ms=10,
+                               drain_ms=20, reads=0)
+        serial = MagicMock(in_waiting=0, read=Mock(side_effect=read))
+        with tempfile.TemporaryDirectory() as out, \
+                patch.object(stress.serial, "Serial", return_value=serial), \
+                patch.object(stress.time, "monotonic_ns", side_effect=lambda: now * 1_000_000), \
+                patch.object(stress.time, "sleep"), patch.object(stress, "set_demo_mode"):
+            decoder, _, _, _, timing = stress.capture(args, Path(out))
+
+        self.assertEqual(len(decoder.wave_samples), 4)
+        self.assertEqual(decoder.bad_crc, 1)
+        self.assertEqual(timing["stream_first_rx_seconds"], .016)
+        self.assertEqual(timing["stream_last_rx_seconds"], .082)
+        self.assertTrue(timing["stream_rx_coverage_ok"])
 
     def test_delayed_reader_skips_slots_without_drift_or_swd_extension(self):
         now_ms = 0
