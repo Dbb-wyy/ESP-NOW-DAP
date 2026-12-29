@@ -1,6 +1,6 @@
 # S3 主机 + C6 从机 + STM32F103 联调
 
-适用于 [V2 单笔协议](protocol.md)。首轮 S3 + C6 结果见[约 4 米实测](results/v2-4m-results.md)。先做近端、单目标、单探针验证，后做距离、速率和板卡对照。新 S3 到手时，先考虑用原始镜像做新旧板对照，避免同时改变硬件和协议。
+适用于 [V2 单笔协议](protocol.md)。[首轮 4 米实测](results/v2-4m-results.md)使用 64 B。当前默认 128 B，见[包长和距离对照](results/dap-128-results.md)。先做近端、单目标、单探针验证，后做距离、速率和板卡对照。新 S3 到手时，先考虑用原始镜像做新旧板对照，避免同时改变硬件和协议。
 
 ## 切换无线 DAP 包长
 
@@ -10,14 +10,14 @@
 
 ## 1. 两块桥板
 
-已烧好冻结版时直接从第 2 节开始。首次构建先加载 ESP-IDF 6.0.2 环境，在仓库根目录运行 `bash tools/build_flash.sh --no-flash host slave_c6`，核对两端实际 sdkconfig 的包长、信道和配对材料。下方两条 flash 命令会写入桥板。
+已烧好冻结版时直接从第 2 节开始。首次构建先加载 ESP-IDF 6.0.2 环境，在仓库根目录运行 `bash tools/build_flash.sh --no-flash --keep-build host slave_c6`。核对两端 sdkconfig 的包长和信道，确认共用本地配对文件。若已按上一节完成成对烧录，直接进入第 2 节。单独执行 `tools/flash.py` 时会尝试加载默认的 ESP-IDF 6.0.2 激活脚本，未读取 `IDF_ENV`。下方两条 flash 命令会写入桥板。
 
-- 主工作树 `/home/dbb/Workspace/ESP32/ESP-NOW_DAP` 是原版对照。标签 `baseline-s3-c6-24m-20261228`，原包位于该树 `perf_out/baselines/baseline-s3-c6-24m-20261228/`。回退时成对恢复。硬件对照不要重编原版代替原包。
+- 以下路径和设备标识来自原测试环境，其他电脑请换成本机检出目录与实读标识。原版对照工作树为 `/home/dbb/Workspace/ESP32/ESP-NOW_DAP`。标签 `baseline-s3-c6-24m-20261228`，原包位于该树 `perf_out/baselines/baseline-s3-c6-24m-20261228/`。回退时成对恢复。硬件对照不要重编原版代替原包。
 - V2 工作树 `/home/dbb/Workspace/ESP32/ESP-NOW_DAP-v2`。主从都烧 V2，保留 `.local/wlink_pair.h`。当前构建的 S3 主机为 16 MB Flash，灯 GPIO48，C6 从机为 4 MB Flash，灯 GPIO8。新板若实际 Flash 更小，需先更改该板配置并重新构建。灯不亮时以串口日志和探针往返判断。
 - 先只插 S3 与 C6 的烧录串口。`--list` 仅枚举，探测阶段可能复位开发板。上次主机串口标识 `54E2053871`，芯片 `ec:da:3b:94:b2:f0`。从机串口标识 `5C84367346`，芯片 `ac:eb:e6:da:7a:f4`。当次核对芯片、MAC、Flash、USB by-id 及角色。`tools/boards.json` 的 `...:f5:54` 在两个工作区定义不同，不做批量烧录。新板以本次实读为准。
 
 ```bash
-cd /home/dbb/Workspace/ESP32/ESP-NOW_DAP-v2
+# 在当前 V2 仓库根目录执行，下文的设备标识仅为原测试板示例
 git status -sb
 python3 tools/flash.py --list
 # 先将 S3_PORT、C6_PORT 设成本次识别的 /dev/serial/by-id/... 完整路径
@@ -32,7 +32,7 @@ python3 tools/flash.py --variant slave_c6 --port "${C6_PORT:?}" --capture 10
 在 V2 仓库根目录执行，需安装 C 编译器、libusb 开发包和 OpenOCD。
 
 1. 先不接 F103，主从相隔 0.5–1 米无遮挡，观察两端 `Peer discovered`、`gen`、`up`、速率以及 `mac_fail`。主从的代次数值不要求相等。启动日志里的 `Link up as` 只表示本机初始化完成。仅有广播 RSSI 且长期没有单播，优先排查版本、组、信道、首选对端和单播速率。
-2. 接 S3 原生 USB OTG。使用本次 DAP 的 USB 序列号，旧主机为 `ECDA3B94B2F0`。退出 OpenOCD 等占用接口 2 的程序。以下工具仅作测量，不是调试必需软件。它交替读取 DAP 包长和包数，独立计时本地 USB 描述符请求。选择 192 B 实验档后，下面两条查询命令改用 `v2-192`，预期 192/1。默认 `v2-128` 预期 128/1，64 B 对照用 `v2` 预期 64/1，旧原包用 `v1` 预期 64/8。
+2. 接 S3 原生 USB OTG。使用本次 DAP 的 USB 序列号，本次基线主机为 `ECDA3B94B2F0`。退出 OpenOCD 等占用接口 2 的程序。以下工具仅作测量，不是调试必需软件。它交替读取 DAP 包长和包数，独立计时本地 USB 描述符请求。选择 192 B 实验档后，下面两条查询命令改用 `v2-192`，预期 192/1。默认 `v2-128` 预期 128/1，64 B 对照用 `v2` 预期 64/1，旧原包用 `v1` 预期 64/8。
 
 ```bash
 mkdir -p perf_out/tmp perf_out/results
@@ -78,7 +78,7 @@ python3 tools/perf/bench.py bulk-read --target f1x --adapter-serial "$DAP" --swd
 ```
 
 - 每档同位置、同朝向、同供电、同信道，近处、4 米无遮挡、4 米有柜、回到近处，每点至少三轮。记录两端日志与测试时间。先跑 V2 自适应，再对比 V2 固定 24、固定 1，必要时加 6、12。对照 V1 时记录协议与加密开销一起变化。只验证二手板时使用同一份原始 V1 固件，旧→新→旧交替。
-- 观察 `beacon_dbm` 与 `unicast_dbm`、两个方向的 `mac_fail`、`retry`、`dap_fail` 和实际速率。若 MAC 成功高而业务失败，继续看从机执行、主机收包和 USB。若仅连续读快而间隔查询差，记录空闲后首笔、P99 与最长中断。不要靠灯色归因。
+- 观察 `beacon_dbm` 与 `unicast_dbm`、两个方向的 `mac_fail`、`retry`、`dap_fail` 和 `rate`。该字段是本板成功设置的单播速率，不能证明每个物理帧的实际速率。若 MAC 成功高而业务失败，继续看从机执行、主机收包和 USB。若仅连续读快而间隔查询差，记录空闲后首笔、P99 与最长中断。不要靠灯色归因。
 - 固定档通过各角色对应的 `idf.py ... menuconfig` 选择。固定 24 关闭 `WLINK_ADAPTIVE`，固定 1 选择 `WLINK_TX_RATE_1M`。`EXPECTED_RATE=1 EXPECTED_ADAPTIVE=n bash tools/build_flash.sh --keep-build --no-flash host slave_c6` 只校验所选配置并编译，不修改速率选项。恢复 24 起步并开启自适应后用默认构建命令。
 - 失败演练先用 DAP_Info。主从分别重启、USB 重插、上位机退出、从机断电后恢复，并测一轮 CDC 并发。若 IN 停滞，先保留日志，终止调试进程，测试重新连接。若仍停滞，恢复原生 USB 总线连接并重新核对身份。丢失写应答属于结果未知，重新连接后先读回，不直接整笔重发。
 - 先完成身份、只读校验、重连和恢复，再安排可覆盖目标的实际擦写和验证。吞吐以成功校验的字节数除以含失败、恢复和重试的总时间。记录首试结果、最长失败、P50/P95/P99、两端最低堆和栈余量。详细门槛见[测试规范](testing.md)。

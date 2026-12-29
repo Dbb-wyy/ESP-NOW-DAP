@@ -50,7 +50,7 @@ V1 有柜时连续 2999/3000、间隔 32/50，移柜后连续 3000/3000、两轮
 
 ## 如何使用这版基线
 
-- 建议当前组合选 `adapter speed 20000`，依据为同一延时档的五次分项测试和十次标准烧录。40 MHz 单次最高值不作为稳定吞吐。参见[时钟实现](../../components/debug_probe/DAP/Source/DAP.c#L61)。
+- 该次 64 B 测试组合建议选 `adapter speed 20000`，依据为同一延时档的五次分项测试和十次标准烧录。40 MHz 单次最高值不作为稳定吞吐。参见[时钟实现](../../components/debug_probe/DAP/Source/DAP.c#L61)。
 - S3 原生 USB 同时提供 CDC 与 CMSIS-DAP。C6 GPIO6 接目标 TX，GPIO7 接目标 RX，双方共地，使用 3.3 V UART 电平。调试时可打开 CDC，停核期间目标程序通常暂停输出。串口与 SWD 共享无线链路，串口使用独立队列，过载可能丢数据。未测持续双向串口与烧录并发。
 - 本报告固定在首版 V2 的 64 B 单笔基线。后续实验见 [128 B 对照](dap-128-results.md)和[串口报告](uart-reliability.md)。
 

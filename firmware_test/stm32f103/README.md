@@ -20,23 +20,32 @@
 
 ## 一次烧录，按需切换
 
-以下 Bash 示例用于本次 64 KiB F103。烧录会覆盖目标程序，先确认容量与探针，保存原 Flash。每次新建目录，保留备份直至恢复核对完成。
+以下 Bash 示例仅用于允许覆盖、原本正在运行的 64 KiB F103。先按[联调手册](../../docs/bringup.md)核对容量、运行状态和探针，设置 `DAP` 为实际 USB 序列号。编程和恢复会复位目标，不能恢复原来的 RAM、寄存器或暂停现场。每次新建目录并记下路径，保留备份直至恢复核对完成。
 
 ```bash
-set -e
 mkdir -p perf_out/backups
 D=$(mktemp -d -p perf_out/backups f103-backup.XXXXXXXX)
-P=ECDA3B94B2F0
+P=${DAP:?请先指定探针序列号}
+echo "Backup: ${D:?}"
 ocd() {
-  openocd -f interface/cmsis-dap.cfg -c "adapter serial $P" -c "transport select swd" \
+  openocd -f interface/cmsis-dap.cfg -c "adapter serial ${P:?}" -c "transport select swd" \
     -f target/stm32f1x.cfg -c "adapter speed 2000" -c init "$@" -c shutdown
 }
-ocd -c "dump_image $D/original.bin 0x08000000 65536" -c "dump_image $D/copy.bin 0x08000000 65536"
+(
+set -e
+test -d "${D:?}"
+test -s firmware_test/stm32f103/build/demo.bin
+ocd -c poll -c "dump_image $D/original.bin 0x08000000 65536"
+ocd -c "dump_image $D/copy.bin 0x08000000 65536"
 test "$(wc -c < "$D/original.bin")" -eq 65536
 cmp "$D/original.bin" "$D/copy.bin"
 ocd -c "program firmware_test/stm32f103/build/demo.bin verify reset 0x08000000"
 ocd -c "dump_image $D/reference.bin 0x08000000 32768"
+test "$(wc -c < "$D/reference.bin")" -eq 32768
+)
 ```
+
+确认子 shell 成功后再运行测试。若编程期间失联，先恢复链路并读回检查，勿直接重跑写入。
 
 | 模式 | RAM 值 | 负载 |
 |---|---:|---|
@@ -47,7 +56,7 @@ ocd -c "dump_image $D/reference.bin 0x08000000 32768"
 | wave | 4 | 30 Hz 模拟转速，600 至 3000 rpm，4 秒三角波 |
 | mixed-wave | 5 | 波形与 Flash 读回 |
 
-运行以下命令前将 M 改成所需模式。输出目录必须尚未存在。脚本每次先读 Flash 与本机 bin 比对，再按配套 ELF 中的 demo_mode 地址写入模式，等待 demo_active 确认。切换会清零 stress_stats。结束时尝试切回静默，若断线可复位目标。
+下面是 10 秒短测，按需修改 `M`，并将 `PORT` 换成实际 CDC 端口。正式并发验收按[测试规范](../../docs/testing.md)使用 20 秒、20 次读回。测量脚本请求 SWD 20 MHz，独立于上方备份命令的 2 MHz。输出目录必须尚未存在。脚本每次先读 Flash 与本机 bin 比对，再按配套 ELF 中的 demo_mode 地址写入模式，等待 demo_active 确认。切换会清零 stress_stats。结束时尝试切回静默，若断线可复位目标。
 
 ```bash
 M=mixed-wave
@@ -63,12 +72,17 @@ python3 tools/perf/uart_stress.py "$PORT" "perf_out/results/$(basename "$D")/$M"
 
 读回每块 32 KiB。串口 115200 8N1，每帧 32 字节，小端。波形帧依次为 A5 5A 04、序号 u32、目标毫秒 u32、转速 u16、17 个 0x21、CRC16（初值 0xffff，多项式 0x1021）。加 --keep-raw 可保留完整串口捕获、Flash 读回、日志和 wave.csv。wave.csv 记录有效样本，频率按目标时间戳计算，不能据此判断 PC 显示延迟。串口接收可能包含切换确认期间的数据，双向模式另有 500 ms 尾窗。
 
-默认保留统计、每次 Flash 读回的 SHA-256 以及异常取证文件。查看 result.json 的 integrity_issues 和目标计数。严格模式下即使测量完成，发现坏帧、漏发或 SWD 超出窗口等也会返回 2。旧镜像使用 --stats，不能与 --mode 混用。
+默认保留统计、每次 Flash 读回的 SHA-256 以及异常取证文件。查看 result.json 的 integrity_issues 和目标计数。无有效收流、读回不完整或 OpenOCD 失败等情况会返回 1。测量完成后，参考摘要不符或波形频率超出 28–32 Hz 会返回 2，`--strict` 还会对坏帧、漏发、SWD 超窗等问题返回 2。旧镜像使用 --stats，不能与 --mode 混用。
 
-测试结束后在保留 D 和 ocd 函数的终端恢复原程序。
+即使严格验收失败，也应在链路稳定后恢复原程序。以下示例在保留 `D` 和 `ocd` 的终端整片回写 64 KiB，并确认 `poll` 显示 running。
 
 ```bash
+(
+set -e
+test "$(wc -c < "${D:?}/original.bin")" -eq 65536
+cmp "$D/original.bin" "$D/copy.bin"
 ocd -c "program $D/original.bin verify reset 0x08000000"
-ocd -c "dump_image $D/restored.bin 0x08000000 65536"
+ocd -c "dump_image $D/restored.bin 0x08000000 65536" -c poll
 cmp "$D/original.bin" "$D/restored.bin"
+)
 ```

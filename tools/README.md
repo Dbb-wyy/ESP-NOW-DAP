@@ -1,111 +1,50 @@
-# tools/
+# 构建与烧录工具
 
-把开发板跑起来用的辅助脚本。它们不参与固件构建；`git` 跟踪它们，是为了让一份全新的检出
-也能直接用。
+以下命令从仓库根目录运行。配置和烧录在 Linux 上使用 Bash、Python 3 和 ESP-IDF，推荐已验证的 6.0.2。常用流程见[联调手册](../docs/bringup.md)，测量见[性能工具说明](perf/README.md)。
 
-## `espconfig` — 同步 S3 主机和 C6 从机包长
-
-运行 `./tools/espconfig` 打开 ESP-IDF 菜单，或直接执行 `./tools/espconfig 64`、`./tools/espconfig 128`、`./tools/espconfig 192`。保存后重新构建并烧录两端，见[联调手册](../docs/bringup.md)。
-
-## `flash.py` — 先认板子，再烧它该跑的变体
-
-桥有五个变体，两块无线板还是同一颗芯片，所以 `/dev/ttyACM0` 说明不了任何事：每次重新枚举
-端口号都会变。`flash.py` 先从板子自身取身份，取到了才写：
-
-1. **枚举** `/dev/serial/by-id`（稳定名字）——`--list` 到这里就停，不碰板子；
-2. **探测**芯片和 MAC，用 `esptool flash-id`（只读查询 ROM loader；板子会短暂复位进 loader）；
-3. **解析变体**：芯片 + MAC 经 `tools/boards.json` 映射，再和编译进 `build_r_<variant>`
-   的角色、目标芯片交叉校验；
-4. **拒绝**：镜像比源码旧、构建报告的角色不符、或同型号两块板都插着且都没映射，都直接拒绝；
-5. **打印表格并询问**——不按 `y` 什么都不会烧；
-6. 通过 `idf.py -B build_r_<variant> -p <port> flash` 烧录，然后抓启动日志、核对角色锚点
-   （以及 panic/brownout 特征）。
+## `espconfig` 配置 DAP 包长
 
 ```bash
-tools/flash.py --list                    # 只看端口，不探测
-tools/flash.py --probe                   # 打印已插板子的芯片 + MAC
-tools/flash.py --variant host            # 打印计划、询问、烧录
-tools/flash.py --variant slave_s3 --yes  # 无人值守（CI、重复测试）
-tools/flash.py --variant slave_s3 --learn  # 顺便记录 MAC -> variant
+./tools/espconfig 128
+bash tools/build_flash.sh --no-flash --keep-build host slave_c6
 ```
 
-## 一条命令烧两块板
+包长可选 64、128、192 B。不带参数时打开 S3 主机的 ESP-IDF 配置菜单。首次使用会初始化缺失的 `sdkconfig.r_host` 和 `sdkconfig.r_slave_c6`。工具仅将所选 DAP 包长同步至 C6，从机其余选项和其他变体各自配置。包长切换后重新构建并烧录两端。
 
-两块板都插上时，`--all` 会探测、按映射解析各自的变体，并**并行**烧录（每块板是独立的
-USB 设备，两个 `idf.py` 不共享任何东西：`build_r_<variant>` 目录不同、`sdkconfig.r_<variant>`
-也不同）：
+## `build_flash.sh` 按角色构建和烧录
+
+| 命令 | 行为 |
+|---|---|
+| `bash tools/build_flash.sh host slave_c6` | 先依次构建，再依次烧录，每块板分别确认。不指定角色时也使用这两项 |
+| `bash tools/build_flash.sh --no-flash --keep-build host slave_c6` | 只构建，保留完整目录供增量编译 |
+| `bash tools/build_flash.sh --no-build --keep-build host slave_c6` | 跳过脚本的显式构建，使用已有产物。底层 `idf.py flash` 仍可能触发构建 |
+| `bash tools/build_flash.sh --dry-run host slave_c6` | 激活并检查 ESP-IDF 环境，打印计划，无构建、探测或烧录 |
+
+角色有 `wired`、`host`、`slave_s3`、`slave_c6` 和 `slave_c3`。每个角色使用自己的 `sdkconfig.r_<variant>` 和 `build_r_<variant>/`。默认配置链由 `sdkconfig.defaults` 加相应的 `sdkconfig.defaults.wired`、`sdkconfig.defaults.wireless_host` 或 `sdkconfig.defaults.wireless_slave` 组成。无线构建会核对角色、目标芯片、初始速率、信道及自适应开关，默认期望 24 Mbps、信道 1、自适应开启。可用 `EXPECTED_RATE`、`EXPECTED_CHANNEL`、`EXPECTED_ADAPTIVE` 更改检查值。改变这些变量只影响校验，实际配置仍以角色配置文件为准。
+
+无线组件配置阶段会调用 `tools/pair_key.py` 准备本地配对材料。两端应在同一工作树构建并保留 `.local/wlink_pair.h`。配对材料及含密钥的固件、ELF 和构建目录请保存在本地。
+
+成功烧录后，或只构建且全部成功后，默认裁剪构建目录，保留烧录镜像与参数、配置 JSON、ELF、MAP 和指定日志。用 `--keep-build`（同 `--no-prune`）保留构建中间产物。裁剪时可加 `--gz-symbols` 将 ELF 和 MAP 压缩到 `symbols/`。裁剪后下一次构建需要全量重编。脚本遇到失败会停止后续角色，构建或烧录失败的角色保留现场。
+
+`espconfig` 和 `build_flash.sh` 默认加载 `~/.espressif/tools/activate_idf_v6.0.2.sh`，可用 `IDF_ENV` 指定可由 Bash 加载的激活脚本。`flash.py` 启动烧录子进程时会尝试默认激活路径，也继承调用环境。使用其他安装时，直接运行 `flash.py` 前先激活相应环境。启动日志采集还需要当前 Python 能导入 pyserial。
+
+## `flash.py` 核对板卡并烧录
+
+烧录板卡前关闭串口监视器，优先用 `/dev/serial/by-id/` 路径。默认组合用 S3 主机和 C6 从机，`wired`、`host`、`slave_s3` 都用 S3，需用 MAC 区分角色。先核对芯片、MAC、角色和镜像，再确认写入。
 
 ```bash
-tools/flash.py --all --dry-run     # 只看会烧什么，按板逐条打印
-tools/flash.py --all               # 两块板，一次确认
-tools/flash.py --all --yes         # 无人值守
-tools/flash.py --pair              # 同上，但要求恰好一块 host + 一块 slave
-tools/flash.py --all --jobs 1      # 串行烧（最慢、在 hub 上最稳）
+python3 tools/flash.py --list
+python3 tools/flash.py --probe
+python3 tools/flash.py --variant host --dry-run
 ```
 
-每个 worker 自己烧、自己抓启动日志（`build_r_<variant>/boot_flash.log`）、自己核对变体锚点；
-结尾按板汇总，所以一块失败不影响另一块的报告。不在映射里的板会带警告跳过；两块板映射到
-同一个变体是硬错误。
+`--list` 只枚举串口。`--probe` 和单板或批量的 `--dry-run` 会用 `esptool flash-id` 查询设备，可能复位板卡。`--dry-run` 在写入前打印计划。单板有歧义时，再加 `--port` 并提供已核对的 by-id 路径。明确指定端口可覆盖已有角色映射。`--learn` 在单板烧录成功后更新 [`boards.json`](boards.json) 中的 MAC 映射，随后才检查启动日志。
 
-注意：探测会把每块板复位进 ROM loader，所以烧完大约一秒后链路会自己重新配对（1 秒一次的
-信标负责这件事）。
-
-`tools/boards.json` 是学到的映射表。给板子加映射：用 `--learn` 烧一次，或直接编辑该文件
-（MAC 小写，变体取 `wired|host|slave_s3|slave_c6|slave_c3`）。
-
-退出码：`0` 完成，`1` 拒绝/失败，`2` 需要人决策（没板子、端口有歧义、未知板、`--pair`
-时缺 host 或 slave）。
-
-## `perf/` — 测量工具链
-
-见 [`perf/README.md`](perf/README.md) 和 `docs/archive/v1/perf.md`（指标口径与基线）。
-
-## `build_flash.sh` — 一步完成两块无线板的构建和烧录
-
-`flash.py` 负责烧；`build_flash.sh` 先把正确的镜像做出来，再把两步绑在一起——因为 24 Mbps
-构建依赖 per-role defaults 链，漏了这条链会静默编出 **1 Mbps** 固件。
+烧录前会检查产物、源码时间戳和构建角色等元数据。烧录后采集 `build_r_<variant>/boot_flash.log`，检查角色启动日志及 panic、brownout 等异常特征。启动检查失败时先核对镜像与设备状态，再决定是否重刷或只重新采集日志。确认写入范围后可用 `--yes` 跳过提示，`build_flash.sh` 的 `-y` 和 `--yes` 会传递此选项。封装脚本对部分烧录或启动检查失败会再尝试一次。
 
 ```bash
-tools/build_flash.sh                 # 构建 + 烧 host 和 slave_c6（默认）
-tools/build_flash.sh host slave_c6   # 显式指定变体，按此顺序烧
-tools/build_flash.sh --no-flash      # 只构建（例如跑 soak 测试前）
-tools/build_flash.sh --no-build      # 烧现有的 build_r_<v> 镜像
-tools/build_flash.sh --dry-run       # 只打印计划，什么都不碰
-tools/build_flash.sh -y              # 不询问（flash.py --yes）
+python3 tools/flash.py --all --dry-run
+python3 tools/flash.py --all --jobs 1
 ```
 
-每个变体执行 `idf.py -B build_r_<v> -D SDKCONFIG=sdkconfig.r_<v>
--D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.defaults.<role>" build`，然后断言
-exit 0、出现 `Project build complete`、`sdkconfig.r_<v>` 里的 target/role/24M/channel
-正确、且 `bridge.bin` 存在；随后调用 `tools/flash.py --variant <v> --yes`：它从
-`/dev/serial/by-id` + `esptool flash-id` + `tools/boards.json` 推导板子身份，镜像过期或
-角色不符就拒绝，烧完抓启动日志核对锚点（对端在线时包括
-`ESP-NOW transmit rate ... 24 Mbps`）。第一个失败即停，探测/连接的瞬时错误重试一次，
-最后打印按变体的构建/烧录汇总和 `RESULT: OK|FAILED`。
-
-### 编译后裁剪（默认开启）
-
-构建目录不做增量开发时，绝大部分体积是中间产物（`build_r_host` 约 157–234M），真正需要
-留下的只有烧录和调试用的几件套（约 0.9M + 调试符号）：
-
-```bash
-tools/build_flash.sh --no-flash            # 构建后自动裁剪
-tools/build_flash.sh --keep-build          # 保留完整构建目录（增量编译用）
-tools/build_flash.sh --no-prune            # --keep-build 的别名
-tools/build_flash.sh --gz-symbols          # 连 bridge.elf/.map 也 gzip 成 symbols/*.gz
-```
-
-裁剪保留：`bridge.bin`、`flash_args`/`flasher_args.json`、`config/sdkconfig.json`、
-`bootloader/bootloader.bin`、`partition_table/partition-table.bin`、`bridge.elf`、
-`bridge.map`、`symbols/`（`--gz-symbols` 时）以及 `*_skill.log`。烧录用 `flash.py`
-读 `flash_args`；openocd/gdb 用 `bridge.elf` 查符号、`bridge.map` 查地址。实测：
-`build_r_wired` 157M → 8.9M（省 147M），加 `--gz-symbols` → 2.5M（省 154M）；代价是下次
-构建变成全量重编（每个组合约 1–2 分钟）。构建或烧录失败的变体**不裁剪**，保留现场。
-
-### 脚本替你处理的两件事
-
-* **IDF 激活脚本**——它只接受从 `$0` 看起来像 `bash`/`sh` 的 shell 里被 source，脚本直接
-  source 会中止；`build_flash.sh` 先用 `bash -c` 重执行自己一次，让 `$0` 成为 `bash`。
-  另外它的可选尾部步骤 `eim select` 在受限环境下会失败、让整个脚本返回 1，但环境其实已
-  就绪，所以脚本以 `idf.py` 是否在 `PATH` 上为准，只把 rc 打成一注释；
-* **串口语法**——`idf.py -D SDKCONFIG=...` 必须按变体设置，烧录绝不能写死 `ttyACM<N>`。
+`--all` 按 MAC 映射处理所有已识别板卡，未映射的板卡会跳过。批量烧录前逐板核对探测结果与映射，尤其是同芯片的多个角色。`--pair` 额外要求至少一块主机和一块从机，也会处理其他已映射板卡。批量模式忽略 `--port` 和 `--variant`，默认并行烧录并逐板报告，`--jobs 1` 改为串行。两个不同 MAC 映射同一变体时拒绝执行。

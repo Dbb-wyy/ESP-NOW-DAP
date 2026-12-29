@@ -29,4 +29,4 @@ GDB → OpenOCD → USB bulk → S3 主机 → ESP-NOW → 从机 → SWD → �
 
 [目标 UART](../components/target_uart/) 与 USB CDC 之间使用独立的串口队列、每方向四槽窗口和累计确认。串口和 DAP 共享无线发送槽。已发送的串口帧会占用空口，SWD 停核也会暂停依赖 CPU 的目标波形。因此并发测试采用运行态 Flash 读回。
 
-[指示灯](../components/status_led/)反映近期链路状态。定位问题时依次核对本地 USB 枚举、远端 DAP_Info、目标识别和 UART 有效帧。具体边界见[协议规范](protocol.md)，接线见[联调手册](bringup.md)。
+[指示灯](../README.md#状态灯)分别显示各板近期的链路状态和会话。串口指示由 DTR 或电脑下行数据触发，目标自行输出日志不改变会话状态。定位问题时依次核对本地 USB 枚举、远端 DAP_Info、目标识别和 UART 有效帧。两板各自通过控制台输出统计，尚未实现从 S3 USB 读取从机统计的接口。具体边界见[协议规范](protocol.md)，接线见[联调手册](bringup.md)。
