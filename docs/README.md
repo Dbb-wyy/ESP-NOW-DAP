@@ -14,6 +14,8 @@
 
 ## 实测与研究
 
+- [V2 迁移、独立评审与诊断验收](results/v2-diagnostics.md)区分开发分支回归和原板只读结果。
+
 - [64、128、192 B 对照及 4–10 米实测](results/dap-128-results.md)记录当前 DAP 成绩和适用范围。
 - [串口可靠性](results/uart-reliability.md)记录各代串口与统一测试固件的表现。
 - [首版 V2 的 4 米基线](results/v2-4m-results.md)对应历史提交 b7eea2d。
