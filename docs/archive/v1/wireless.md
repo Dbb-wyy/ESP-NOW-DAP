@@ -1,4 +1,4 @@
-> 第一代历史资料。当前实验分支见 [V2 协议](wireless-v2.md)和[上板验证](bringup-v2.md)。
+> 历史快照，保留当时的结论、路径及版本假设。当前操作参见[联调手册](../../bringup.md)，实现参见[协议规范](../../protocol.md)。
 
 # Wireless Bridge: SWD debugging + serial over ESP-NOW
 

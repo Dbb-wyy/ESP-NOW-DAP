@@ -1,5 +1,7 @@
 # 无线串口可靠性实验
 
+当前操作见[统一测试固件](../../firmware_test/stm32f103/README.md)。旧版 RAM 地址仅适用于对应历史 ELF。下文按实验顺序记录，最新验收在文末。
+
 ## 4 米改版前数据
 
 S3 主机 + C6 从机运行标签 `v2-s3-c6-4m-20261228`，通过原版 OpenOCD 0.12.0 同时读取 F103 Flash。使用 `p01` 的 USART1 接线与 HAL 初始化，115200 8N1。F103 临时改用 64 MHz，以减少 8 MHz 轮询接收产生的硬件错误。两轮都实测，8 MHz 结果仅用于说明测量干扰。
@@ -14,7 +16,7 @@ S3 主机 + C6 从机运行标签 `v2-s3-c6-4m-20261228`，通过原版 OpenOCD 
 
 ## 历史测试方法（旧夹具）
 
-当前入口已迁移到 [统一测试固件](../firmware_test/stm32f103/README.md)。以下仅记录旧版流程。旧版脚本从 p01 创建临时副本并构建，终端显示镜像目录和 `stress_stats` 地址。F103 已备份时，可用 OpenOCD 烧录该临时目录的 `build/p01.bin`。每轮前复位 F103，让目标计数和主机序列都从零开始。测试期间目标运行，Flash 走只读路径。使用 ESP-IDF 的 Python 或其他带 pyserial 的解释器运行如下命令。
+当前入口已迁移到 [统一测试固件](../../firmware_test/stm32f103/README.md)。以下仅记录旧版流程。旧版脚本从 p01 创建临时副本并构建，终端显示镜像目录和 `stress_stats` 地址。F103 已备份时，可用 OpenOCD 烧录该临时目录的 `build/p01.bin`。每轮前复位 F103，让目标计数和主机序列都从零开始。测试期间目标运行，Flash 走只读路径。使用 ESP-IDF 的 Python 或其他带 pyserial 的解释器运行如下命令。
 
 ```bash
 python3 tools/perf/uart_stress.py "$CDC_PORT" perf_out/uart-test \
@@ -66,7 +68,7 @@ S3 + C6，0.5–1 米，桥固件 0c3ebac（串口实现 8799d63），F103 64 MH
 | uart_busy / uart_merged / uart_old_ack | 无线资源争用、合并次数、无效或过时确认 |
 | uart_retry / uart_timeout / uart_duplicate / uart_gap / uart_rx_busy | 重发、过期、重复、前序缺失、接收队列满 |
 
-### 下一轮实测
+### v4 历史复测条件
 
 用同一个 p01 中断版镜像比较 v3 和 v4，保持摆位、供电、SWD 请求值与负载一致。先近距离串口独跑（--reads 0）和并发，再做 4 米对照。每轮前复位目标，保留原 Flash 完整备份，结束后恢复并校验。使用 ELF 给出的计数地址。本次 44 B 布局保留旧 6 项，新增 ORE、FE、NE、接收环溢出字节与回显队列溢出帧。
 
@@ -93,7 +95,7 @@ ESP-IDF 6.0.2，五组目标与角色、镜像、分区、flash_args 和 size �
 
 首条警告为 `CMake Deprecation Warning at CMakeLists.txt:3 (cmake_minimum_required):`，另有 TinyUSB 对 FreeRTOS 的依赖声明提醒。归档在本机 `perf_out/releases/uart-wire4-fd2d886-rc1.tar.gz`，含 SOURCE.sha256 和 SHA256SUMS。基于 fd2d886 的未提交候选，不能仅凭基线提交复现。
 
-主代理负责协议、集成和构建。esp_scan 选用 gpt-6-luna 复核原始证据和窗口风险，esp_worker 选用 gpt-6.2-sol 更新 p01 和 PC 工具。调度指定模型与角色配置相同，独立计量及实际额度未知。复核后将整窗丢弃改为逐帧过期。回放覆盖 ACK、队列、乱序、控制命令、会话和 DAP 争用，USB、DAP、基准工具及压测脚本离线通过。尚未连接设备。
+主代理负责协议、集成和构建。esp_scan 选用 gpt-6-luna 复核原始证据和窗口风险，esp_worker 选用 gpt-6.2-sol 更新 p01 和 PC 工具。调度指定模型与角色配置相同，独立计量及实际额度未知。复核后将整窗丢弃改为逐帧过期。回放覆盖 ACK、队列、乱序、控制命令、会话和 DAP 争用，USB、DAP、基准工具及压测脚本离线通过。该阶段记录截止于上板前。
 
 ## 统一 F103 固件验收（2026-12-28）
 
@@ -111,3 +113,7 @@ V2 工作树，S3 + C6，128 B DAP，OpenOCD 0.12，SWD 请求 20 MHz。保持�
 CRC 统计覆盖所有接收帧。两轮双向压力下 F103 均收到 1000 个有效下行帧，分别记录 60、42 次 USART 噪声标志，无溢出或帧格式错误。无法仅凭这些计数确认上行错误来源。两轮波形均约 30 Hz。短测未覆盖远距离、长稳和界面延迟。测试后恢复原程序，64 KiB 全量比对一致，CPU 运行中。
 
 协作记录：Luna（gpt-6-luna）核对依赖，Sol（gpt-6.2-sol）编写主机脚本与测试，主代理负责目标固件、集成、文档和实板验收。主代理具体型号及各方额度用量未知。修正静默休眠、运行时校验占用 SRAM、波形填充字节及跨轮残留问题。主机单元测试 16 项通过。
+
+## 4 米复测状态
+
+[冻结版复测](dap-128-results.md)期间串口线脱落。PC 收到 0 字节，波形和并发均待重新验收。现行步骤见[测试规范](../testing.md)。

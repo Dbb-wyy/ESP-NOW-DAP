@@ -1,9 +1,9 @@
-> 第一代历史资料。当前实验分支见 [V2 协议](wireless-v2.md)和[上板验证](bringup-v2.md)。
+> 历史快照，保留当时的结论、路径及版本假设。当前操作参见[联调手册](../../bringup.md)，实现参见[协议规范](../../protocol.md)。
 
-# 性能基线与测量手册（docs/perf.md）
+# 性能基线与测量手册（docs/archive/v1/perf.md）
 
 > 状态：T0.1 基线快照 · 2026-11-06 · `HEAD = 32408ff`
-> 配套计划：[`.agent/Plan_v3.md`](../.agent/Plan_v3.md)。口径（D1）由该文件定义；本文件只放**可复现的事实与数字**，以及待填的 A/B / 预算 / 稳定性表。
+> 配套计划：`.agent/Plan_v3.md`（历史文件）。口径（D1）由该文件定义；本文件只放**可复现的事实与数字**，以及待填的 A/B / 预算 / 稳定性表。
 > 规则：本文件只记录实测；未实测的写「待测」或明确标注「假设」。
 
 ## 1. 口径定义（D1）
@@ -120,7 +120,7 @@
 
 `tools/perf/bench.py` 本身只用标准库（`subprocess`/`statistics`/`json`/`argparse`/`re`/`hashlib`/`shlex`），所以系统 `python3` 也能跑（只是没有 `--recover`）。外部依赖仅 `openocd` 0.12.0，另需能打开 S3 的 CMSIS-DAP USB 节点。
 
-用法与失败分类见 [`tools/perf/README.md`](../tools/perf/README.md)。
+用法与失败分类见 [`tools/perf/README.md`](../../../tools/perf/README.md)。
 
 ## 3. 预算表（T2.1，2026-11-07 · HEAD `df7c8a5`）
 

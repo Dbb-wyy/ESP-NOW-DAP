@@ -1,6 +1,6 @@
 # ESP-NOW_DAP 协作约定
 
-查看 [八阶段路线图](docs/roadmap.md) 和 [架构方案](docs/firmware-v2-plan.md)。通用调试器的验收入口是标准 USB CMSIS-DAP v2、原版 OpenOCD、GDB Server 和 CDC。
+查看 [八阶段路线图](docs/roadmap.md) 和 [架构方案](docs/architecture.md)。通用调试器的验收入口是标准 USB CMSIS-DAP v2、原版 OpenOCD、GDB Server 和 CDC。
 
 ## 多模型协作与额度控制
 

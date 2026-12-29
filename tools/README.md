@@ -54,7 +54,7 @@ tools/flash.py --all --jobs 1      # 串行烧（最慢、在 hub 上最稳）
 
 ## `perf/` — 测量工具链
 
-见 [`perf/README.md`](perf/README.md) 和 `docs/perf.md`（指标口径与基线）。
+见 [`perf/README.md`](perf/README.md) 和 `docs/archive/v1/perf.md`（指标口径与基线）。
 
 ## `build_flash.sh` — 一步完成两块无线板的构建和烧录
 

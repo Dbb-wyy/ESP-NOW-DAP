@@ -1,7 +1,7 @@
 # tools/perf — 性能测量工具（Plan_v3 T1.1）
 
 当前串口、波形和并发测试共用 [STM32F103 统一测试固件](../../firmware_test/stm32f103/README.md)。
-`bench.py` 用一条命令跑出 `docs/perf.md` §1 定义的三个口径之一，输出 JSON + Markdown
+`bench.py` 用一条命令跑出 `docs/archive/v1/perf.md` §1 定义的三个口径之一，输出 JSON + Markdown
 （含参数快照、原始样本、n/min/p50/mean/p95/max、每次失败的分类与重试记录）。
 **不属于固件构建**，不改 `main/` 与 `components/`。
 
@@ -43,7 +43,7 @@ tools/perf/bench.py --check
 # 打印将执行的 openocd 命令，不运行
 tools/perf/bench.py flash-program --elf test/shaobing_gimbalchangeauthor.elf --dry-run
 
-# 1) 单次 64 B DAP 往返 —— 微秒
+# 1) 单次 OpenOCD mdw 单字读取 —— 微秒
 tools/perf/bench.py rtt --target f4x --swd-khz 2000 --reps 30
 
 # 2) 链路批量读（dump_image，按给定字节数，唯一真实字节搬运口径）—— KiB/s
@@ -85,6 +85,6 @@ tools/perf/bench.py flash-program --target f4x \
 
 ## 与计划的关系
 
-- 口径定义：`docs/perf.md` §1（D1）；基线数值：`docs/perf.md` §2.4。
-- 每个 A/B 实验：改一处（commit）→ 用同一用例、同一参数跑 before/after → 把两行填进 `docs/perf.md` §4。
+- 口径定义：`docs/archive/v1/perf.md` §1（D1）；基线数值：`docs/archive/v1/perf.md` §2.4。
+- 每个 A/B 实验：改一处（commit）→ 用同一用例、同一参数跑 before/after → 把两组结果写入 `docs/results/` 下的对应报告。
 - 脚本改动本身不是性能证据；只有数据行才算。

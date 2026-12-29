@@ -10,7 +10,7 @@ S3 ECDA3B94B2F0 → ESP-NOW → C6 GPIO4/5 → STM32F103，设备 ID 0x6410。�
 
 ## 近距离和约 4 米
 
-OpenOCD 在 F103 运行态从 `0x08000000` 起读取 32 KiB，SWD 请求 2 MHz。近端和远端各六份均与[原版记录](firmware-audit.md)的 SHA-256 一致。近端中位 26.568 KiB/s，4 米中位 26.559 KiB/s。近端相对 V1 历史值 24.55 KiB/s 高约 8.2%。V1 在 4 米处缺少同口径成功读回。
+OpenOCD 在 F103 运行态从 `0x08000000` 起读取 32 KiB，SWD 请求 2 MHz。近端和远端各六份均与[原版记录](../archive/v1/firmware-audit.md)的 SHA-256 一致。近端中位 26.568 KiB/s，4 米中位 26.559 KiB/s。近端相对 V1 历史值 24.55 KiB/s 高约 8.2%。V1 在 4 米处缺少同口径成功读回。
 
 `tools/perf/interval.c` 交替查询远端 DAP 包数和包长。以下为从 USB OUT 到 IN 的命令耗时，含桥内重试。间隔查询成功后等待 400 ms，P99 取排序后第 ceil(0.99 × N) 项。
 
@@ -50,9 +50,9 @@ V1 有柜时连续 2999/3000、间隔 32/50，移柜后连续 3000/3000、两轮
 
 ## 如何使用这版基线
 
-- 建议当前组合选 `adapter speed 20000`，依据为同一延时档的五次分项测试和十次标准烧录。40 MHz 单次最高值不作为稳定吞吐。参见[时钟实现](../components/debug_probe/DAP/Source/DAP.c#L61)。
+- 建议当前组合选 `adapter speed 20000`，依据为同一延时档的五次分项测试和十次标准烧录。40 MHz 单次最高值不作为稳定吞吐。参见[时钟实现](../../components/debug_probe/DAP/Source/DAP.c#L61)。
 - S3 原生 USB 同时提供 CDC 与 CMSIS-DAP。C6 GPIO6 接目标 TX，GPIO7 接目标 RX，双方共地，使用 3.3 V UART 电平。调试时可打开 CDC，停核期间目标程序通常暂停输出。串口与 SWD 共享无线链路，串口使用独立队列，过载可能丢数据。未测持续双向串口与烧录并发。
-- 保留当前协议和 64 B 单笔作为对照。先补测 CDC 并发、掉线恢复和多轮距离测试。随后按[路线图](roadmap.md)单独评估 128 B，窗口保持 1。对照应固定硬件、摆位、镜像和 SWD 档，比较完整烧录时间、每 KiB 事务数、单字 P99 与校验结果。
+- 本报告固定在首版 V2 的 64 B 单笔基线。后续实验见 [128 B 对照](dap-128-results.md)和[串口报告](uart-reliability.md)。
 
 ## 本机证据
 

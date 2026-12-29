@@ -13,6 +13,6 @@ CONFIG_WLINK_CHANNEL=1
 
 # ESP-NOW defaults to 1 Mbps, which spends ~1 ms of airtime per 64 byte DAP packet.
 # 24 Mbps measured best for flashing over the relay (54 Mbps lost 1 request frame in
-# 9 of 10 runs, 24 Mbps lost none in 10 on V1, see docs/perf.md). V2 starts here
+# 9 of 10 runs, 24 Mbps lost none in 10 on V1, see docs/archive/v1/perf.md). V2 starts here
 # and adapts by default. Disable CONFIG_WLINK_ADAPTIVE for fixed-rate tests.
 CONFIG_WLINK_TX_RATE_24M=y

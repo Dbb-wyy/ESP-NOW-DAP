@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Performance bench for the ESP-NOW_DAP wireless bridge (Plan_v3 T1.1).
 
-One command per case, producing the metrics defined in `docs/perf.md` §1 (D1):
+One command per case, producing the metrics defined in `docs/archive/v1/perf.md` §1 (D1):
 
   rtt               one 64 B DAP round trip        -> microseconds
   bulk-read         dump_image <len> bytes         -> KiB/s (real bytes)
@@ -57,7 +57,7 @@ DEFAULT_READ_ADDR = {"f1x": "0x08000000", "f4x": "0x08000000"}
 HANG_KINDS = {"hang_after_target", "hang_during_program", "hang_before_target", "dap_dead"}
 
 # Relative gate rules, applied against perf_out/baseline.json (--save-baseline).
-# Absolute floors come from docs/perf.md §4 (Plan_v3 T4.1); they are written
+# Absolute floors come from docs/archive/v1/perf.md §4 (Plan_v3 T4.1); they are written
 # here as data so the tool and the doc cannot drift apart silently.
 GATE_RULES = {
     "rtt": {"metric": "p99", "op": "<=", "factor": 0.8,

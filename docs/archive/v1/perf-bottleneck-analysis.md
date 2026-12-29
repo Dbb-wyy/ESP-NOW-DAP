@@ -1,8 +1,10 @@
+> 历史快照，保留当时的结论、路径及版本假设。当前操作参见[联调手册](../../bringup.md)，实现参见[协议规范](../../protocol.md)。
+
 # 无线 SWD 性能瓶颈分析（宏观推测版）
 
 > 状态：**推断文档，未做任何新实测**（2026-11-07，硬件不在场）。
-> 依据：仓库代码静态阅读 + openocd v0.12.0 源码 + `docs/perf.md` 中**既有测量数据**（只借用原始值，不沿用其归因结论）。
-> 标注：【推断】= 由代码/数据反推，误差 ±30–50%；【实测】= 引用 `docs/perf.md` 已有测量；【证据】= 可直接引用的代码位置。
+> 依据：仓库代码静态阅读 + openocd v0.12.0 源码 + `docs/archive/v1/perf.md` 中**既有测量数据**（只借用原始值，不沿用其归因结论）。
+> 标注：【推断】= 由代码/数据反推，误差 ±30–50%；【实测】= 引用 `docs/archive/v1/perf.md` 已有测量；【证据】= 可直接引用的代码位置。
 > 注：Kconfig/文档里的「24 Mbps」= 802.11g 24 Mbit/s 速率，工作在 2.4 GHz 频段。
 
 ---
@@ -25,7 +27,7 @@
 
 ## 1. 方法与口径
 
-- 不做新测量，只用 `docs/perf.md` 的**原始值**（吞吐 / RTT p50 / 烧录 WALL / 速率 A/B）重新反推，并逐项标注推断误差。
+- 不做新测量，只用 `docs/archive/v1/perf.md` 的**原始值**（吞吐 / RTT p50 / 烧录 WALL / 速率 A/B）重新反推，并逐项标注推断误差。
 - 既有数据的**同口径相对比较可信**（重复性 ≈1%），**绝对归因不可信**（理由见 §2.4）。
 - 本文所有「收益预测」都是 `T = 固定开销 + 每命令数据量 / 单位数据成本` 的模型外推，量级可信、绝对值 ±30–50%。
 
@@ -77,7 +79,7 @@ openocd `cmsis_dap_swd_write_from_queue()`（`cmsis_dap.c:763-825`）把 `pendin
 
 ### 2.4 既有结论哪里不可信（4 条硬证据）
 
-1. **同表内部矛盾**：`docs/perf.md` §3 说 2000 kHz bulk-read「每包 2237 µs（固定 1728 + SWD 509）」，但同文档记录的吞吐 27.939 KiB/s 反推应为 **1678 µs**——差 559 µs（33%）。其「固定开销 1728 µs 是地板」的说法系统性高估了可压缩余量。
+1. **同表内部矛盾**：`docs/archive/v1/perf.md` §3 说 2000 kHz bulk-read「每包 2237 µs（固定 1728 + SWD 509）」，但同文档记录的吞吐 27.939 KiB/s 反推应为 **1678 µs**——差 559 µs（33%）。其「固定开销 1728 µs 是地板」的说法系统性高估了可压缩余量。
 2. **SWD 按名义时钟记账**：`DAP.h:329` 的 `PIN_DELAY_SLOW`（`volatile count; while(--count);`）实际每迭代 4.5–5 周期，而 `DAP.c:46-49` 按 `DELAY_SLOW_CYCLES=3` 折算 → 有效时钟只有名义 54%；S3 从机（Xtensa）与 C6（RISC-V）再差 1.72×。旧分解没有建模这一点。
 3. **「64 B 是上限」从未验证**：openocd 明确支持设备上报包大小（见 §3.1），固件侧的 64 B 全是应用层常量（见 §3.1 证据）。
 4. **bench.py 会藏失败/错标环境**：`:377-384` 重试成功即丢失败记录；`:92-109` classify 缺 `Pipe error`/`timeout waiting for algorithm` 分支；`:147` 快照硬编码 host/slave_c6（S3 轮被标错）；`:186-187` by-id 解析永不生效；`:242-253` 无 p99；`:528` flash-program 的默认 ELF 是 F103 镜像。
@@ -240,7 +242,7 @@ openocd `cmsis_dap_swd_write_from_queue()`（`cmsis_dap.c:763-825`）把 `pendin
 - 无线链路：`wireless_link.c`（含 `:74-79` 空口注释）、`wireless_link_priv.h`（`WLINK_MAX_PAYLOAD=246`）、`Kconfig.projbuild:295-335`
 - 失败路径：`bridge_host.c`、`eub_vendord.c`、`eub_abort.c:15`
 - 测量工具缺陷：`tools/perf/bench.py:92-109,147,186-187,242-253,377-384,528`
-- 原始数据：`docs/perf.md` §2.4/§3/§3.3/§3.6/§5
+- 原始数据：`docs/archive/v1/perf.md` §2.4/§3/§3.3/§3.6/§5
 - ESP-NOW 速率能力（§9）：`esp_wifi_types_generic.h:1483-1489`（`wifi_tx_rate_config_t` = phymode/rate/ersu/dcm）、`:670-673`（`WIFI_PHY_MODE_11B/11G/HT20/HT40`）、`esp_now.h:86`（`typedef wifi_tx_rate_config_t esp_now_rate_config_t;`）、`esp_now.h:36`（`ESP_NOW_MAX_DATA_LEN_V2 1470`）
 - TCP 可靠性参数（§9.7，IDF v6.0.2 内置 lwIP）：`lwip/src/include/lwip/opt.h:1384`（`LWIP_TCP_RTO_TIME 3000`）、`lwip/src/include/lwip/priv/tcp_priv.h:116-126`（`TCP_TMR_INTERVAL 250`、`TCP_SLOW_INTERVAL 500`）、`lwip/src/core/tcp.c:163-165`（backoff `{1,2,3,4,5,6,7,…}`）、`tcp.c:1285-1304`（`rtime >= rto` 才重传 + RTO 指数退避）
 

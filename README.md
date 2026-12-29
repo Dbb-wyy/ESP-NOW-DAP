@@ -1,6 +1,6 @@
 # ESP-NOW-DAP
 
-**中文** | **[English](#english)** · [V2 联调](docs/bringup-v2.md) · [无线协议](docs/wireless-v2.md) · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/firmware-v2-plan.md) · [V1 排查](docs/firmware-audit.md) · [V2 实测](docs/v2-4m-results.md)
+**中文** | **[English](#english)** · [文档索引](docs/README.md) · [V2 联调](docs/bringup.md) · [无线协议](docs/protocol.md) · [八阶段路线图](docs/roadmap.md) · [架构方案](docs/architecture.md) · [V1 排查](docs/archive/v1/firmware-audit.md) · [V2 实测](docs/results/v2-4m-results.md)
 
 ---
 
@@ -14,7 +14,7 @@ ESP-NOW-DAP 是一个基于 [ESP-IDF](https://github.com/espressif/esp-idf) 的�
 - **无线主机（host）**：插在 PC 上的 ESP32-S3，把 USB CDC 串口与 CMSIS-DAP 数据通过 ESP-NOW 转发给从机。
 - **无线从机（slave）**：放在目标旁边，只接目标板的串口、SWD（SWCLK/SWDIO）与 BOOT/RST，**完全不使用自己的 USB 口**，因此 ESP32-C6 / ESP32-C3 这类无 USB-OTG 的芯片也能当从机。
 
-V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup-v2.md)。
+V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup.md)。
 
 本项目派生自 Espressif 的 [ESP USB Bridge](https://github.com/espressif/esp-usb-bridge)（EUB），详见[来源与致谢](#来源与致谢)。上游自带的「大容量存储 / UF2 拖拽烧录」链路已在本仓库的重构中删除，现在只保留串口桥、SWD 桥与无线桥三件事。
 
@@ -79,7 +79,7 @@ idf.py -B build_wired -D SDKCONFIG=sdkconfig.wired \
 | `slave_c6` | ESP32-C6 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 | `slave_c3` | ESP32-C3 | 无线从机 | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | 目标侧从机，体积更小 |
 
-下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
+下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/results/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
 
 ## 来源与致谢
 
@@ -91,7 +91,7 @@ idf.py -B build_wired -D SDKCONFIG=sdkconfig.wired \
 
 - `components/wireless_link/` —— 带对端发现与按流分发的 ESP-NOW 链路
 - `components/bridge/` —— 在 USB、目标串口/SWD 引脚与链路之间做角色分发的中间层（`bridge.c` 共享链路 + `bridge_wired/host/slave.c` 每角色一个文件）
-- `docs/wireless.md` —— 无线部分的设计说明
+- `docs/protocol.md` —— 无线部分的设计说明
 
 所有源自 EUB 的文件中，上游版权声明均原样保留；本仓库不携带上游仓库的提交历史。
 
@@ -159,7 +159,7 @@ openocd -s tcl -f interface/cmsis-dap.cfg -f target/<target.cfg>.cfg -c 'adapter
 
 - **无线主机**插在 PC 上。它的 USB CDC 口与 CMSIS-DAP bulk 接口会被转发到链路上。
 - **无线从机**与目标的串口、SWD（SWCLK/SWDIO）以及 BOOT/RST 引脚相连。它完全不使用自己的 USB 口，因此 ESP32-C6 / ESP32-C3 这类没有 USB-OTG 的芯片也能胜任。
-V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup-v2.md)。
+V2 两端须在同一工作树用相同配对材料构建，信道一致，成对升级。见[联调说明](docs/bringup.md)。
 
 `esptool`、`idf.py monitor` 与 OpenOCD 的用法和 wired 模式完全一样：CDC 的 line coding 与 DTR/RTS 复位时序都会被隧道到从机，因此目标可以在 PC 侧不做任何改动的情况下被烧录和调试。
 
@@ -171,11 +171,11 @@ openocd -f interface/cmsis-dap.cfg -f target/esp32s3.cfg -c 'adapter speed 1000'
 idf.py -p /dev/ttyACMx monitor
 ```
 
-编译方法见[角色与目标芯片](#角色与目标芯片)；协议、SWD 重传模型、引脚配置与已知限制记录在 [docs/wireless.md](docs/wireless.md) 中。
+编译方法见[角色与目标芯片](#角色与目标芯片)；协议、SWD 重传模型、引脚配置与已知限制记录在 [docs/protocol.md](docs/protocol.md) 中。
 
 ### 无线性能
 
-下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
+下述历史数据属于 V1。[V2 在约 4 米处的实测](docs/results/v2-4m-results.md)中，64 KiB 全片烧录、校验和复位中位耗时 3.42 秒。
 
 **SWD 烧录吞吐（实测，2026-11-05）**：S3 主机（CMSIS-DAP）经 ESP-NOW 无线连接到 C6 从机，从机 SWD 接 STM32F103C8（目标 flash 64 KiB）。
 
@@ -232,7 +232,7 @@ wired 角色同样支持状态灯（默认随 `sdkconfig.defaults.esp32s3` 用 G
 
 - 源自 **ESP USB Bridge** 的部分：Copyright 2020-2026 Espressif Systems (Shanghai) Co Ltd.
 - `components/debug_probe/DAP/` 下的 CMSIS-DAP 源码：Copyright (c) 2013-2022 ARM Limited.
-- 无线层（`components/wireless_link/`、`components/bridge/`、`docs/wireless.md`）以及本仓库中的其他修改：Copyright 2026 Dbb.
+- 无线层（`components/wireless_link/`、`components/bridge/`、`docs/archive/v1/wireless.md`）以及本仓库中的其他修改：Copyright 2026 Dbb.
 
 ## 贡献
 
@@ -321,7 +321,7 @@ Both wireless roles require the CMSIS-DAP SWD debug interface; the role default 
 | `slave_c6` | ESP32-C6 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 | `slave_c3` | ESP32-C3 | wireless slave | `sdkconfig.defaults;sdkconfig.defaults.wireless_slave` | Slave next to the target, smaller footprint |
 
-The historical figures below cover V1. [V2 measurements](docs/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
+The historical figures below cover V1. [V2 measurements](docs/results/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
 
 ## Origin and credits
 
@@ -333,7 +333,7 @@ What this repository adds is the wireless layer and the plumbing that makes a ro
 
 - `components/wireless_link/` — an ESP-NOW link with peer discovery and per-stream dispatch
 - `components/bridge/` — the role dispatching layer between USB, the target UART/SWD pins and the link (`bridge.c` shared, `bridge_wired/host/slave.c` one file per role)
-- `docs/wireless.md` — the wireless design notes
+- `docs/protocol.md` — the wireless design notes
 
 Upstream copyright notices are retained unchanged in every file that came from EUB; this repository does not carry the upstream commit history.
 
@@ -413,11 +413,11 @@ openocd -f interface/cmsis-dap.cfg -f target/esp32s3.cfg -c 'adapter speed 1000'
 idf.py -p /dev/ttyACMx monitor
 ```
 
-Build instructions are in [Roles and target chips](#roles-and-target-chips); the protocol, the SWD retransmission model, the pin configuration and the known limitations are documented in [docs/wireless.md](docs/wireless.md).
+Build instructions are in [Roles and target chips](#roles-and-target-chips); the protocol, the SWD retransmission model, the pin configuration and the known limitations are documented in [docs/protocol.md](docs/protocol.md).
 
 ### Wireless performance
 
-The historical figures below cover V1. [V2 measurements](docs/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
+The historical figures below cover V1. [V2 measurements](docs/results/v2-4m-results.md) show a median of 3.42 s for programming, verifying and resetting a 64 KiB STM32F103 at about 4 m.
 
 **SWD flashing throughput (measured 2026-11-05)**: an S3 host (CMSIS-DAP) paired with a C6 slave over ESP-NOW, the slave driving an STM32F103C8 (64 KiB flash) through SWD.
 
@@ -484,7 +484,7 @@ as-is in the SPDX header of the file it belongs to:
 
 - Portions originating from **ESP USB Bridge**: Copyright 2020-2026 Espressif Systems (Shanghai) Co Ltd.
 - CMSIS-DAP sources under `components/debug_probe/DAP/`: Copyright (c) 2013-2022 ARM Limited.
-- The wireless layer (`components/wireless_link/`, `components/bridge/`, `docs/wireless.md`)
+- The wireless layer (`components/wireless_link/`, `components/bridge/`, `docs/archive/v1/wireless.md`)
   and other modifications made in this repository: Copyright 2026 Dbb.
 
 ## Contributing
