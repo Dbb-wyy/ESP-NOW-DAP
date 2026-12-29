@@ -1,6 +1,6 @@
 # V2 无线协议与 USB 边界
 
-适用分支 `codex/transport-v2`，128 B 固件基线 `c60ba88`，另有 192 B 实验选项。V2 表示固件代际，CMSIS-DAP v2 表示 USB 调试接口。空口版本由两端编译选项决定。
+适用于 V2 主线 `main`，128 B 固件基线 `c60ba88`，另有 192 B 实验选项。V2 表示固件代际，CMSIS-DAP v2 表示 USB 调试接口。空口版本由两端编译选项决定。
 
 | 两端的 Wireless DAP packet size | 空口版本 | DAP 逻辑包 | DAP 在途数 |
 |---|---|---:|---:|
