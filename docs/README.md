@@ -12,7 +12,7 @@
 
 ## 实测与研究
 
-- [64 B 与 128 B 对照及 4 米复测](results/dap-128-results.md)记录当前 DAP 成绩和适用范围。
+- [64、128、192 B 对照及 4 米复测](results/dap-128-results.md)记录当前 DAP 成绩和适用范围。
 - [串口可靠性](results/uart-reliability.md)记录各代串口与统一测试固件的表现。
 - [首版 V2 的 4 米基线](results/v2-4m-results.md)对应历史提交 b7eea2d。
 - [SWD 性能研究](research/swd-performance-study.md)说明对标方式、候选优化和验收假设。

@@ -2,9 +2,15 @@
 
 适用于 [V2 单笔协议](protocol.md)。首轮 S3 + C6 结果见[约 4 米实测](results/v2-4m-results.md)。先做近端、单目标、单探针验证，后做距离、速率和板卡对照。新 S3 到手时，先考虑用原始镜像做新旧板对照，避免同时改变硬件和协议。
 
+## 切换无线 DAP 包长
+
+在仓库根目录运行 `./tools/espconfig`，进入 **END-config → Wireless link → Wireless DAP packet size**，选择 64、128 或 192 B，保存退出。脚本打开 host 菜单，仅将包长同步给 slave_c6。首次使用会初始化缺失的角色配置。旧版 64 B 和双开关 192 B 配置请先通过该入口迁移。直接使用 ESP-IDF 菜单时，须分别修改两端的角色配置。
+
+也可以直接运行 `./tools/espconfig 192`，数字可换为 64 或 128。配置保存在 sdkconfig.r_host 与 sdkconfig.r_slave_c6。接好两块烧录串口，运行 `bash tools/build_flash.sh --keep-build host slave_c6` 成对编译烧录。保留构建目录可加快后续切换。第 2 节介绍如何核对实际包长。
+
 ## 1. 两块桥板
 
-已烧好冻结版时直接从第 2 节开始。首次构建先加载 ESP-IDF 6.0.2 环境，在仓库根目录运行 `bash tools/build_flash.sh --no-flash host slave_c6`，核对两端实际 sdkconfig 的 WLINK_DAP_128、信道和配对材料。下方两条 flash 命令会写入桥板。
+已烧好冻结版时直接从第 2 节开始。首次构建先加载 ESP-IDF 6.0.2 环境，在仓库根目录运行 `bash tools/build_flash.sh --no-flash host slave_c6`，核对两端实际 sdkconfig 的包长、信道和配对材料。下方两条 flash 命令会写入桥板。
 
 - 主工作树 `/home/dbb/Workspace/ESP32/ESP-NOW_DAP` 是原版对照。标签 `baseline-s3-c6-24m-20261228`，原包位于该树 `perf_out/baselines/baseline-s3-c6-24m-20261228/`。回退时成对恢复。硬件对照不要重编原版代替原包。
 - V2 工作树 `/home/dbb/Workspace/ESP32/ESP-NOW_DAP-v2`。主从都烧 V2，保留 `.local/wlink_pair.h`。当前构建的 S3 主机为 16 MB Flash，灯 GPIO48，C6 从机为 4 MB Flash，灯 GPIO8。新板若实际 Flash 更小，需先更改该板配置并重新构建。灯不亮时以串口日志和探针往返判断。
@@ -26,7 +32,7 @@ python3 tools/flash.py --variant slave_c6 --port "${C6_PORT:?}" --capture 10
 在 V2 仓库根目录执行，需安装 C 编译器、libusb 开发包和 OpenOCD。
 
 1. 先不接 F103，主从相隔 0.5–1 米无遮挡，观察两端 `Peer discovered`、`gen`、`up`、速率以及 `mac_fail`。主从的代次数值不要求相等。启动日志里的 `Link up as` 只表示本机初始化完成。仅有广播 RSSI 且长期没有单播，优先排查版本、组、信道、首选对端和单播速率。
-2. 接 S3 原生 USB OTG。使用本次 DAP 的 USB 序列号，旧主机为 `ECDA3B94B2F0`。退出 OpenOCD 等占用接口 2 的程序。以下工具仅作测量，不是调试必需软件。它交替读取 DAP 包长和包数，独立计时本地 USB 描述符请求。默认 `v2-128` 预期 128/1，64 B 对照用 `v2` 预期 64/1，旧原包用 `v1` 预期 64/8。
+2. 接 S3 原生 USB OTG。使用本次 DAP 的 USB 序列号，旧主机为 `ECDA3B94B2F0`。退出 OpenOCD 等占用接口 2 的程序。以下工具仅作测量，不是调试必需软件。它交替读取 DAP 包长和包数，独立计时本地 USB 描述符请求。选择 192 B 实验档后，下面两条查询命令改用 `v2-192`，预期 192/1。默认 `v2-128` 预期 128/1，64 B 对照用 `v2` 预期 64/1，旧原包用 `v1` 预期 64/8。
 
 ```bash
 mkdir -p perf_out/tmp perf_out/results

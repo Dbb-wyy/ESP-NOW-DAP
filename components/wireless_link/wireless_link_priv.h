@@ -7,7 +7,9 @@
 
 enum {
     WL_HELLO = 0, WL_PING, WL_PONG, WL_SERIAL, WL_CONTROL, WL_DAP, WL_SERIAL_ACK,
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_192)
+    WL_VERSION = 6, WL_DAP_LIMIT = 192,
+#elif defined(CONFIG_WLINK_DAP_128)
     WL_VERSION = 5, WL_DAP_LIMIT = 128,
 #else
     WL_VERSION = 4, WL_DAP_LIMIT = 64,
@@ -16,6 +18,8 @@ enum {
     WL_HEADER = 28, WL_MTU = 250, WL_PAYLOAD = WL_MTU - WL_HEADER,
     WL_HOST = 1, WL_SLAVE = 2
 };
+_Static_assert(WL_DAP_LIMIT <= WL_PAYLOAD, "DAP payload must fit in a single wireless frame");
+
 typedef struct {
     uint8_t type, role, sub;
     uint16_t size;

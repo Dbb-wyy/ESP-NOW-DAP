@@ -74,8 +74,9 @@ typedef struct usb_device_ops {
     /**
      * @brief Exchange one wireless DAP packet synchronously in the USB sender task.
      *
-     * Return 1..128 bytes with CONFIG_WLINK_DAP_128 enabled, or 1..64 in the
-     * standard mode. Return zero to fail the IN transfer. Check
+     * Return 1..192 bytes with CONFIG_WLINK_DAP_192 enabled, 1..128 with only
+     * CONFIG_WLINK_DAP_128 enabled, or 1..64 in the standard mode.
+     * Return zero to fail the IN transfer. Check
      * usb_device_vendor_current() before sending and while waiting for replies.
      * Both buffers are valid only during this call.
      */

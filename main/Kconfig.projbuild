@@ -317,13 +317,22 @@ menu "END-config"
                 bool "54 Mbps (802.11g, shortest airtime, loses frames on this link)"
         endchoice
 
-        config WLINK_DAP_128
-            bool "Use 128-byte logical wireless CMSIS-DAP packets"
+        choice WLINK_DAP_SIZE
+            prompt "Wireless DAP packet size"
             depends on BRIDGE_ROLE_WIRELESS_HOST || BRIDGE_ROLE_WIRELESS_SLAVE
-            default y
+            default WLINK_DAP_128
             help
-                Enable on both boards for wire v5. Disable on both for the
-                64-byte wire v4 reference. USB full-speed bulk MPS stays 64.
+                Select the same packet size on both boards. Each size uses a
+                distinct wire version. USB full-speed bulk MPS remains 64 bytes
+                and only one DAP transaction is outstanding.
+
+            config WLINK_DAP_64
+                bool "64 B (wire v4)"
+            config WLINK_DAP_128
+                bool "128 B (wire v5, default)"
+            config WLINK_DAP_192
+                bool "192 B (wire v6, experimental)"
+        endchoice
 
         config WLINK_ADAPTIVE
             bool "Adapt the unicast rate to MAC delivery feedback"

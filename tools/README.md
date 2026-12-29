@@ -3,6 +3,10 @@
 把开发板跑起来用的辅助脚本。它们不参与固件构建；`git` 跟踪它们，是为了让一份全新的检出
 也能直接用。
 
+## `espconfig` — 同步 S3 主机和 C6 从机包长
+
+运行 `./tools/espconfig` 打开 ESP-IDF 菜单，或直接执行 `./tools/espconfig 64`、`./tools/espconfig 128`、`./tools/espconfig 192`。保存后重新构建并烧录两端，见[联调手册](../docs/bringup.md)。
+
 ## `flash.py` — 先认板子，再烧它该跑的变体
 
 桥有五个变体，两块无线板还是同一颗芯片，所以 `/dev/ttyACM0` 说明不了任何事：每次重新枚举

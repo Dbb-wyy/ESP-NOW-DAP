@@ -113,10 +113,12 @@ static void protocol(void)
     wl_encode(frame, &ack);
     assert(wl_decode(&got, frame, WL_HEADER, WL_HOST) && got.id == ack.id);
     assert(!wl_decode(&got, frame, WL_HEADER + 1, WL_HOST));
-    frame[2] = 3;
-    assert(!wl_decode(&got, frame, WL_HEADER, WL_HOST));
-    frame[2] = 2;
-    assert(!wl_decode(&got, frame, WL_HEADER, WL_HOST));
+    assert(WL_VERSION == EXPECTED_WL_VERSION && WL_DAP_LIMIT == EXPECTED_DAP_SIZE);
+    assert(DEBUG_PROBE_PACKET_SIZE == EXPECTED_DAP_SIZE);
+    for (unsigned version = 2; version <= 6; version++) {
+        frame[2] = version;
+        assert(wl_decode(&got, frame, WL_HEADER, WL_HOST) == (version == EXPECTED_WL_VERSION));
+    }
     wl_encode(frame, &h);
     for (unsigned i = 0; i < 6; i++) {
         frame[i] ^= 0x80;
@@ -155,7 +157,9 @@ static void protocol(void)
     for (unsigned n = 0; n <= WL_PAYLOAD + 1; n++) {
         h.size = n;
         h.type = WL_DAP;
-        assert(wl_valid(&h) == (n && n <= 64));
+        assert(wl_valid(&h) == (n && n <= EXPECTED_DAP_SIZE));
+        wl_encode(frame, &h);
+        assert(wl_decode(&got, frame, WL_HEADER + n, WL_SLAVE) == (n && n <= EXPECTED_DAP_SIZE));
         h.type = WL_SERIAL;
         assert(wl_valid(&h) == (n && n <= WL_PAYLOAD));
         h.type = WL_CONTROL;
@@ -197,15 +201,19 @@ static bool in_slave;
 static unsigned executions, sends, lost_req, lost_resp, copies, resets;
 static bool wrong, reboot, cancelled, wait_reply, cancel_before_tx;
 static wlink_ticket_t current;
-static uint8_t write_cmd[] = {5, 0, 1, 0, 1, 2, 3, 4}, out[64];
-static struct queue { size_t size; unsigned capacity, count; uint8_t data[8][96]; } q[2];
+static uint8_t write_cmd[] = {5, 0, 1, 0, 1, 2, 3, 4}, out[DEBUG_PROBE_PACKET_SIZE];
+static struct queue {
+    size_t size;
+    unsigned capacity, count;
+    uint8_t data[8][DEBUG_PROBE_PACKET_SIZE + sizeof(wlink_ticket_t) + sizeof(size_t)];
+} q[2];
 static unsigned queues;
 
 int64_t esp_timer_get_time(void) { return now; }
 void vTaskDelay(TickType_t n) { now += 10000LL*n; }
 QueueHandle_t xQueueCreate(unsigned count, size_t size)
 {
-    assert(queues < 2 && count <= 8 && size <= 96);
+    assert(queues < 2 && count <= 8 && size <= sizeof(q[0].data[0]));
     q[queues].size = size;
     q[queues].capacity = count;
     return &q[queues++];
@@ -270,6 +278,15 @@ size_t debug_probe_swd_execute(const uint8_t *req, size_t n, uint8_t *p, size_t 
     if (req[0] == 3) { resets++; p[1] = 0; return 2; }
     executions++;
     if (req[0] == 0) { p[1] = 1; p[2] = 1; return 3; }
+    if (req[0] == 6) {
+        assert(n == EXPECTED_DAP_SIZE && cap == EXPECTED_DAP_SIZE);
+        assert(req[2] == (EXPECTED_DAP_SIZE - 4) / 4 && !req[3] && req[4] == 3);
+        p[1] = req[2];
+        p[2] = 0;
+        p[3] = 1;
+        memset(p + 4, 0xac, cap - 4);
+        return cap;
+    }
     assert(n == sizeof(write_cmd) && !memcmp(write_cmd, req, n));
     p[1] = wait_reply ? 0 : 1;
     p[2] = wait_reply ? 2 : 1;
@@ -356,6 +373,15 @@ int main(void)
     callbacks[1](WLINK_CHANNEL_SWD, 0, (wlink_ticket_t){session, 1}, info, sizeof(info));
     drain();
     assert(executions == 309 && resets == 2);
+    uint8_t block[EXPECTED_DAP_SIZE + 1] = {6, 0, (EXPECTED_DAP_SIZE - 4) / 4, 0, 3};
+    assert(!bridge_probe_exchange(block, sizeof block, out, usb));
+    before = executions;
+    lost_resp = 1;
+    assert(bridge_probe_exchange(block, EXPECTED_DAP_SIZE, out, usb) == EXPECTED_DAP_SIZE);
+    assert(executions == before + 1 && !lost_resp);
+    for (unsigned i = 4; i < sizeof out; i++) assert(out[i] == 0xac);
+    printf("PASS wire v%u: one execution for a retried %u-byte DAP exchange\n",
+           EXPECTED_WL_VERSION, EXPECTED_DAP_SIZE);
     puts("PASS host + slave: dropped requests and responses, retries, queue overflow, stale IDs,");
     puts("     300 writes, WAIT, wrong reply, lost result, USB cancellation and peer reboot");
 }

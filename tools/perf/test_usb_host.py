@@ -64,8 +64,11 @@ static bool usbd_open_edpt_pair(int p, const uint8_t *d, int count, int type,
 #define usbd_edpt_busy(port, ep) (blocked == (ep) || ((ep) == OUT ? out != NULL : dma != NULL))
 #define usbd_edpt_stalled(port, ep) halted[(ep)]
 static size_t in_size(void) {
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_128) || defined(CONFIG_WLINK_DAP_192)
     if (response_len == 64) return 65;
+#ifdef CONFIG_WLINK_DAP_192
+    if (response_len == 128) return 129;
+#endif
 #endif
     return response_len;
 }
@@ -158,7 +161,7 @@ static void recover(void) {
     halted[IN] = false;
     usb_dap_halt_changed(IN, false);
 }
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_128) || defined(CONFIG_WLINK_DAP_192)
 static void recover_partial(void) {
     assert(halted[OUT] && halted[IN] && !dma && !out);
     usbd_edpt_clear_stall(0, IN);
@@ -174,11 +177,11 @@ static void complete_request(const uint8_t *data, size_t len, size_t reply_len) 
     expected_len = len;
     response_len = reply_len;
     packet(data, len > 64 ? 64 : len, 0);
-    if (len > 64) {
+    for (size_t offset = 64; offset < len; offset += 64) {
         assert(out && calls == before);
-        worker(); deliver();
+        if (offset == 64) { worker(); deliver(); }
         assert(out && calls == before);
-        packet(data + 64, len - 64, 0);
+        packet(data + offset, len - offset > 64 ? 64 : len - offset, 0);
     }
     assert(!out);
     worker(); deliver();
@@ -199,13 +202,33 @@ static size_t make_transfer(uint8_t *req, unsigned writes, unsigned reads) {
     return used;
 }
 static void test_split(void) {
-    uint8_t req[128];
+    uint8_t req[USB_DAP_PACKET_SIZE];
     complete_request(req, make_transfer(req, 12, 0), 63);
     complete_request(req, make_transfer(req, 12, 1), 64);
     complete_request(req, make_transfer(req, 12, 2), 65);
     complete_request(req, make_transfer(req, 24, 4), 127);
     complete_request(req, make_transfer(req, 25, 0), 128);
 
+#ifdef CONFIG_WLINK_DAP_192
+    complete_request(req, make_transfer(req, 25, 1), 129);
+    complete_request(req, make_transfer(req, 37, 4), 192);
+    uint8_t big[189] = {0x06, 0, 46};
+    complete_request(big, sizeof(big), 4);
+    complete_request((uint8_t[]){0x06, 0, 47, 0, 2}, 5, 192);
+    int prior = calls;
+    packet(big, 64, 0);
+    packet(big + 64, 64, 0);
+    packet(big + 128, 60, 0);
+    recover_partial();
+    packet(big, 64, 0);
+    worker(); deliver();
+    now += DAP_OUT_TIMEOUT_US - 1;
+    packet(big + 64, 64, 0);
+    now++;
+    usb_dap_complete(token);
+    recover_partial();
+    assert(calls == prior);
+#endif
     uint8_t block[69] = {0x06, 0, 16};
     for (unsigned i = 5; i < sizeof(block); ++i) block[i] = i;
     complete_request(block, sizeof(block), 4);
@@ -358,7 +381,7 @@ int main(void) {
     assert(!dma && out && !halted[IN]);
     request(9, 1, 0);
     worker(); deliver(); finish();
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_128) || defined(CONFIG_WLINK_DAP_192)
     test_split();
 #endif
 }
@@ -374,7 +397,8 @@ def test_usb_host():
         source = folder / "test.c"
         source.write_text(TEST)
         binary = folder / "test"
-        for defines in ([], ["-DCONFIG_WLINK_DAP_128=1"]):
+        for defines in ([], ["-DCONFIG_WLINK_DAP_128=1"],
+                        ["-DCONFIG_WLINK_DAP_192=1"]):
             subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-no-pie", "-g",
                             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                             *defines, "-I", tmp, "-I.", "-Iinclude",

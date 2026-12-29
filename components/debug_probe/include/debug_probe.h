@@ -17,7 +17,9 @@
 // Typical vales are 64 for Full-speed USB HID or WinUSB,
 // 1024 for High-speed USB HID and 512 for High-speed USB WinUSB.
 // In case of SWD, the value needs to be the same as DAP_PACKET_SIZE in DAP_config.h
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_192)
+#define DEBUG_PROBE_PACKET_SIZE 192
+#elif defined(CONFIG_WLINK_DAP_128)
 #define DEBUG_PROBE_PACKET_SIZE 128
 #else
 #define DEBUG_PROBE_PACKET_SIZE 64

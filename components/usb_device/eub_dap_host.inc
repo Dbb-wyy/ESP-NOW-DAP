@@ -10,8 +10,15 @@
 #include <stdatomic.h>
 #include "freertos/queue.h"
 
-#ifdef CONFIG_WLINK_DAP_128
+#if defined(CONFIG_WLINK_DAP_192)
+#define USB_DAP_PACKET_SIZE 192
+#elif defined(CONFIG_WLINK_DAP_128)
 #define USB_DAP_PACKET_SIZE 128
+#else
+#define USB_DAP_PACKET_SIZE EUB_VENDORD_EPSIZE
+#endif
+
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
 #define DAP_OUT_TIMEOUT_US 250000LL
 enum {
     DAP_TRANSFER = 0x05,
@@ -24,8 +31,6 @@ enum {
     DAP_SEQUENCE_CLOCKS = 0x3f,
     DAP_SEQUENCE_DIN = 0x80,
 };
-#else
-#define USB_DAP_PACKET_SIZE EUB_VENDORD_EPSIZE
 #endif
 
 typedef struct {
@@ -45,10 +50,10 @@ static dap_phase_t s_phase;
 static uint8_t s_port, s_ep_out, s_ep_in;
 static _Alignas(4) uint8_t s_out[USB_DAP_PACKET_SIZE];
 static _Alignas(4) uint8_t s_in[USB_DAP_PACKET_SIZE];
-static size_t s_in_len;
+static size_t s_in_len, s_out_received;
 static int64_t s_in_deadline;
 #define DAP_IN_TIMEOUT_US 2000000LL
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
 static int64_t s_out_deadline;
 #endif
 
@@ -87,7 +92,7 @@ static void usb_dap_dispatch(dap_phase_t phase, uint16_t len)
 static void usb_dap_arm(void)
 {
     bool partial = s_phase == DAP_PARTIAL;
-    uint8_t *buffer = s_out + (partial ? EUB_VENDORD_EPSIZE : 0);
+    uint8_t *buffer = s_out + (partial ? s_out_received : 0);
     if (!usbd_edpt_stalled(s_port, s_ep_out) && !usbd_edpt_busy(s_port, s_ep_out) &&
         usbd_edpt_xfer(s_port, s_ep_out, buffer, EUB_VENDORD_EPSIZE)) {
         if (!partial) {
@@ -119,7 +124,7 @@ static void usb_dap_fail(void)
     usb_dap_arm();
 }
 
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
 /* The wireless SWD guard accepts three command types that can cross the USB
  * packet boundary. Return the complete request size when known, a minimum
  * size beyond len if more bytes are needed, or zero for an invalid shape. */
@@ -184,7 +189,7 @@ static void usb_dap_partial_fail(void)
 {
     atomic_store(&s_pending, 0);
     s_phase = DAP_RETRY_OUT;
-    /* Cancel the pending second packet and require USB recovery before a
+    /* Cancel the pending continuation and require USB recovery before a
      * late fragment can be interpreted as the start of another DAP command. */
     if (!usbd_edpt_stalled(s_port, s_ep_out)) {
         usbd_edpt_stall(s_port, s_ep_out);
@@ -202,7 +207,7 @@ static void usb_dap_halt_changed(uint8_t ep, bool halted)
     if (s_phase == DAP_CLOSED) {
         return;
     }
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
     if (s_phase == DAP_PARTIAL && (ep == s_ep_in || ep == s_ep_out)) {
         usb_dap_partial_fail();
         return;
@@ -228,15 +233,19 @@ static bool eub_vendord_xfer_cb(uint8_t port, uint8_t ep, xfer_result_t result, 
     if (port != s_port || s_phase == DAP_CLOSED) {
         return false;
     }
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
     if (ep == s_ep_out && s_phase == DAP_PARTIAL) {
-        size_t len = EUB_VENDORD_EPSIZE + bytes;
+        size_t len = s_out_received + bytes;
         if (result != XFER_RESULT_SUCCESS || !bytes || bytes > EUB_VENDORD_EPSIZE ||
             esp_timer_get_time() >= s_out_deadline) {
             usb_dap_partial_fail();
         } else {
             size_t required = usb_dap_request_bound(len);
-            if (required && required <= len) {
+            if (required > len && required <= sizeof(s_out) && bytes == EUB_VENDORD_EPSIZE) {
+                /* Keep the original deadline across all OUT fragments. */
+                s_out_received = len;
+                usb_dap_arm();
+            } else if (required && required <= len) {
                 usb_dap_dispatch(DAP_EXCHANGE, len);
             } else {
                 usb_dap_partial_fail();
@@ -250,7 +259,7 @@ static bool eub_vendord_xfer_cb(uint8_t port, uint8_t ep, xfer_result_t result, 
             usbd_edpt_stalled(port, s_ep_in)) {
             usb_dap_arm();
         } else {
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
             if (bytes == EUB_VENDORD_EPSIZE) {
                 size_t required = usb_dap_request_bound(bytes);
                 if (!required) {
@@ -258,6 +267,7 @@ static bool eub_vendord_xfer_cb(uint8_t port, uint8_t ep, xfer_result_t result, 
                     return true;
                 }
                 if (required > bytes) {
+                    s_out_received = bytes;
                     s_out_deadline = esp_timer_get_time() + DAP_OUT_TIMEOUT_US;
                     usb_dap_dispatch(DAP_PARTIAL, 0);
                     usb_dap_arm();
@@ -288,7 +298,7 @@ static void usb_dap_complete(void *arg)
     }
     if (s_phase == DAP_RETRY_OUT) {
         usb_dap_arm();
-#ifdef CONFIG_WLINK_DAP_128
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
     } else if (s_phase == DAP_PARTIAL) {
         if (esp_timer_get_time() >= s_out_deadline) {
             usb_dap_partial_fail();
@@ -297,10 +307,9 @@ static void usb_dap_complete(void *arg)
         }
 #endif
     } else if (s_phase == DAP_EXCHANGE) {
-#ifdef CONFIG_WLINK_DAP_128
-        /* A 128-byte read must see a short second USB packet for a 64-byte
-         * response. Zero-pad that case before submitting the transfer. */
-        if (s_in_len == EUB_VENDORD_EPSIZE) {
+#if USB_DAP_PACKET_SIZE > EUB_VENDORD_EPSIZE
+        /* Terminate a shorter, packet-aligned reply with one padding byte. */
+        if (s_in_len && s_in_len < sizeof(s_in) && s_in_len % EUB_VENDORD_EPSIZE == 0) {
             s_in[s_in_len++] = 0;
         }
 #endif

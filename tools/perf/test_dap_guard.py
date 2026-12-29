@@ -191,12 +191,26 @@ int main(void) {
     reject((uint8_t[10]){0x1d, 8, 128, 128, 128, 128, 128, 128, 128, 128}, 10, 64);
     reject((uint8_t[3]){0x7f, 1, 3}, 3, 64);
     reject((uint8_t[DAP_PACKET_SIZE + 1]){3}, DAP_PACKET_SIZE + 1, sizeof reply);
-#if DAP_PACKET_SIZE == 128
-    CHECK(128, 6, 0, 31, 0, 3);
-    check((uint8_t[125]){6, 0, 30, 0, 1}, 125, 4);
-    check((uint8_t[128]){5, 0, 25}, 128, 3);
-    reject((uint8_t[5]){6, 0, 32, 0, 3}, 5, 128);
-#endif
+    const unsigned block_reads = (DAP_PACKET_SIZE - 4) / 4;
+    const unsigned block_writes = (DAP_PACKET_SIZE - 5) / 4;
+    CHECK(DAP_PACKET_SIZE, 6, 0, block_reads, 0, 3);
+    check((uint8_t[DAP_PACKET_SIZE]){6, 0, block_writes, 0, 1}, 5 + 4 * block_writes, 4);
+    uint8_t padded_write[DAP_PACKET_SIZE] = {5, 0, (DAP_PACKET_SIZE - 3) / 5};
+    check(padded_write, 3 + 5 * padded_write[2], 3);
+    assert(debug_probe_swd_execute(padded_write, sizeof padded_write, reply, sizeof reply) == 3);
+    reject((uint8_t[]){6, 0, block_reads + 1, 0, 3}, 5, sizeof reply);
+    reject((uint8_t[DAP_PACKET_SIZE]){6, 0, block_writes + 1, 0, 1}, DAP_PACKET_SIZE, sizeof reply);
+    uint8_t transfer[3 + (DAP_PACKET_SIZE - 3) / 4 + 1] = {5, 0, (DAP_PACKET_SIZE - 3) / 4};
+    memset(transfer + 3, 2, sizeof transfer - 3);
+    check(transfer, sizeof transfer - 1, 3 + 4 * transfer[2]);
+    transfer[2]++;
+    reject(transfer, sizeof transfer, sizeof reply);
+    uint8_t sequence[3 + (DAP_PACKET_SIZE - 2) / 8] = {0x1d, sizeof sequence - 2};
+    memset(sequence + 2, 0x80, sizeof sequence - 2);
+    sequence[sizeof sequence - 1] |= 48;
+    check(sequence, sizeof sequence, DAP_PACKET_SIZE);
+    sequence[sizeof sequence - 1] = 0x80;
+    reject(sequence, sizeof sequence, sizeof reply);
     assert(debug_probe_swd_execute((uint8_t[64]){3}, 64, reply, 64) == 2);
     assert(!live);
     before = actions;
@@ -206,7 +220,7 @@ int main(void) {
 """
 
 
-def test_guard(large=False):
+def run_guard(defines):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         for name in ("sdkconfig.h", "esp_timer.h", "esp_err.h", "esp_log.h",
@@ -219,7 +233,7 @@ def test_guard(large=False):
         (folder / "stubs.h").write_text(STUBS)
         (folder / "test.c").write_text(TEST)
         binary = folder / "test"
-        subprocess.run(["cc", *(["-DCONFIG_WLINK_DAP_128=1"] if large else []), "-std=c11", "-Werror", "-no-pie", "-g",
+        subprocess.run(["cc", *defines, "-std=c11", "-Werror", "-no-pie", "-g",
                         "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
                         "-I", tmp, "-I.", "-Iinclude", "-IDAP/Config", "-IDAP/Include",
                         "-include", str(folder / "stubs.h"), "DAP/Source/DAP.c",
@@ -228,7 +242,12 @@ def test_guard(large=False):
         subprocess.run([str(binary)], timeout=3, check=True)
 
 
+def test_guard():
+    run_guard([])
+    run_guard(["-DCONFIG_WLINK_DAP_128=1"])
+    run_guard(["-DCONFIG_WLINK_DAP_192=1"])
+
+
 if __name__ == "__main__":
     test_guard()
-    test_guard(True)
-    print("PASS CMSIS-DAP packet bounds and SWD GPIO lifecycle")
+    print("PASS 64/128/192-byte CMSIS-DAP packet bounds and SWD GPIO lifecycle")

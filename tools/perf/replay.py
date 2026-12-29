@@ -44,7 +44,7 @@ void vTaskDelay(TickType_t);
 """
 
 
-def test_bridge():
+def run_bridge(packet_size, version, defines):
     with tempfile.TemporaryDirectory() as tmp:
         folder = Path(tmp)
         (folder / "freertos").mkdir()
@@ -54,7 +54,8 @@ def test_bridge():
         (folder / "sdkconfig.h").write_text(MOCK)
         flags = ["cc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror",
                  "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
-                 "-I", tmp, "-I", str(SRC / "bridge"), "-I", str(SRC / "wireless_link")]
+                 f"-DEXPECTED_DAP_SIZE={packet_size}", f"-DEXPECTED_WL_VERSION={version}",
+                 *defines, "-I", tmp, "-I", str(SRC / "bridge"), "-I", str(SRC / "wireless_link")]
         for component in ("usb_device", "status_led", "debug_probe", "wireless_link", "target_uart"):
             flags += ["-I", str(SRC / component / "include")]
         objects = []
@@ -67,6 +68,12 @@ def test_bridge():
         exe = folder / "replay"
         subprocess.run(flags + objects + ["-no-pie", "-o", exe], check=True)
         subprocess.run([exe], timeout=5, check=True)
+
+
+def test_bridge():
+    run_bridge(64, 4, [])
+    run_bridge(128, 5, ["-DCONFIG_WLINK_DAP_128=1"])
+    run_bridge(192, 6, ["-DCONFIG_WLINK_DAP_192=1"])
 
 
 if __name__ == "__main__":

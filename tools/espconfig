@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Choose a wireless DAP size once for the S3 host and C6 slave."""
+import argparse
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+SIZES = ("64", "128", "192")
+SETTING = re.compile(r"^(?:# default:\n)?(?:# )?CONFIG_WLINK_DAP_(64|128|192)(?:=y|=n| is not set)\n?", re.M)
+
+
+def idf(variant, target, role, action):
+    env = os.environ.get("IDF_ENV", str(Path.home() / ".espressif/tools/activate_idf_v6.0.2.sh"))
+    subprocess.run([
+        "bash", "-c", 'env_file=$1; shift; source "$env_file" && idf.py "$@"', "bash", env,
+        "-B", f"build_r_{variant}", "-D", f"SDKCONFIG=sdkconfig.r_{variant}",
+        "-D", f"SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.defaults.wireless_{role}",
+        action, *([target] if action == "set-target" else []),
+    ], cwd=ROOT, check=True)
+
+
+def selected(text):
+    # Legacy configs enabled both flags for v6, or explicitly disabled 128 for v4.
+    for size in reversed(SIZES):
+        if f"CONFIG_WLINK_DAP_{size}=y" in text.splitlines():
+            return size
+    return "64" if SETTING.search(text) else "128"
+
+
+def set_size(text, size):
+    lines = [f"CONFIG_WLINK_DAP_{n}=y" if n == size else f"# CONFIG_WLINK_DAP_{n} is not set"
+             for n in SIZES]
+    block = "\n".join(lines)
+    # IDF 6 marks inherited values with a preceding default comment.
+    # Remove that marker so the explicit choice survives reconfiguration.
+    first = SETTING.search(text)
+    if not first:
+        return text.rstrip("\n") + "\n" + block + "\n"
+    return text[:first.start()] + block + "\n" + SETTING.sub("", text[first.end():])
+
+
+def save(path, text):
+    if path.read_text() == text:
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as tmp:
+        tmp.write(text)
+    pending = Path(tmp.name)
+    try:
+        pending.chmod(path.stat().st_mode & 0o777)
+        pending.replace(path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("size", nargs="?", choices=SIZES, help="omit to open ESP-IDF menuconfig")
+    args = parser.parse_args()
+    boards = [("host", "esp32s3", "host"), ("slave_c6", "esp32c6", "slave")]
+    originals = {}
+    for variant, target, role in boards:
+        path = ROOT / f"sdkconfig.r_{variant}"
+        if not path.exists():
+            idf(variant, target, role, "set-target")
+        text = path.read_text()
+        if (f'CONFIG_IDF_TARGET="{target}"' not in text.splitlines() or
+                f"CONFIG_BRIDGE_ROLE_WIRELESS_{role.upper()}=y" not in text.splitlines()):
+            parser.error(f"Unexpected target or role in {path}")
+        originals[path] = text
+
+    host, slave = originals
+    size = args.size
+    try:
+        if size is None:
+            save(host, set_size(originals[host], selected(originals[host])))
+            idf(*boards[0], "menuconfig")
+            if "CONFIG_BRIDGE_ROLE_WIRELESS_HOST=y" not in host.read_text().splitlines():
+                parser.error("Host role changed; restoring original pair")
+            size = selected(host.read_text())
+        save(host, set_size(host.read_text(), size))
+        save(slave, set_size(originals[slave], size))
+    except BaseException:
+        for path, text in originals.items():
+            save(path, text)
+        raise
+    print(f"host + slave_c6: {size} B. Build and flash both with bash tools/build_flash.sh host slave_c6")
+
+
+if __name__ == "__main__":
+    main()

@@ -24,6 +24,8 @@
 #include "uart_window.h"
 #include "wlink_pair.h"
 
+_Static_assert(WL_MTU <= ESP_NOW_MAX_DATA_LEN, "Wireless frames must fit ESP-NOW v1");
+
 static const char *TAG = "wlink";
 static const uint8_t broadcast[6] = {255,255,255,255,255,255};
 static uint8_t peer[6], own[6];

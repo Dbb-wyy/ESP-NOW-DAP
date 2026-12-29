@@ -56,13 +56,16 @@ int main(int argc, char **argv)
     char *end;
     long count = argc >= 3 ? strtol(argv[2], &end, 10) : 0;
     if ((argc != 4 && argc != 5) || strlen(argv[1]) != 12 || count < 1 || count > 100000 ||
-        *end || (strcmp(argv[3],"v1") && strcmp(argv[3],"v2") && strcmp(argv[3],"v2-128")) ||
+        *end || (strcmp(argv[3], "v1") && strcmp(argv[3], "v2") &&
+                 strcmp(argv[3], "v2-128") && strcmp(argv[3], "v2-192")) ||
         (argc == 5 && strcmp(argv[4], "--continuous"))) {
-        fprintf(stderr, "usage: %s USB_SERIAL COUNT v1|v2|v2-128 [--continuous]\n", argv[0]);
+        fprintf(stderr, "usage: %s USB_SERIAL COUNT v1|v2|v2-128|v2-192 [--continuous]\n", argv[0]);
         return 2;
     }
     const unsigned packets = !strcmp(argv[3], "v1") ? 8 : 1;
-    const unsigned capacity = !strcmp(argv[3], "v2-128") ? 128 : 64;
+    unsigned capacity = 64;
+    if (!strcmp(argv[3], "v2-128")) capacity = 128;
+    if (!strcmp(argv[3], "v2-192")) capacity = 192;
     libusb_context *ctx = NULL;
     if (libusb_init(&ctx)) return 3;
     libusb_device_handle *h = probe(ctx, argv[1]);
