@@ -98,8 +98,18 @@ TEST = r"""
 #include "debug_probe.h"
 unsigned actions, live, fail_at, attempts, buffers, tasks;
 static uint8_t reply[DAP_PACKET_SIZE];
+static uint8_t drain_status;
+static unsigned transfers;
 uint8_t SWD_Transfer(uint32_t request, uint32_t *data) {
     ++actions;
+    if (drain_status) {
+        ++transfers;
+        if (transfers == 1) assert(request == 3 && !data);
+        else {
+            assert((request == (DP_RDBUFF | DAP_TRANSFER_RnW) || request == 3) && data);
+            return drain_status;
+        }
+    }
     if (data && (request & DAP_TRANSFER_RnW)) *data = 0;
     return DAP_TRANSFER_OK;
 }
@@ -170,6 +180,23 @@ int main(void) {
     CHECK(2, 1, 0, 1);
     CHECK(3, 10);
     CHECK(2, 4, 0, 0, 0, 0, 0);
+    // The AP read has already been posted. Failure while draining it must
+    // consume the entire command without executing the current or later ops.
+    const uint8_t flags[] = {0, DAP_TRANSFER_MATCH_MASK, 0x12, 0x13, 2, 3};
+    const uint8_t errors[] = {DAP_TRANSFER_WAIT, DAP_TRANSFER_FAULT};
+    for (unsigned i = 0; i < sizeof flags; i++) {
+        for (unsigned j = 0; j < sizeof errors; j++) {
+            uint8_t cmd[] = {5, 0, 4, 3, flags[i], 2, 2, 0, 0, 2, 2};
+            size_t length = i < 4 ? sizeof cmd : sizeof cmd - 4;
+            transfers = 0;
+            drain_status = errors[j];
+            uint32_t n = DAP_ProcessCommand(cmd, reply);
+            assert((n >> 16) == length && (n & 65535) == 3);
+            assert(reply[0] == 5 && reply[1] == 1 && reply[2] == drain_status);
+            assert(transfers == 2);
+            drain_status = 0;
+        }
+    }
     CHECK(2, 8, 0, 0, 0, 0, 255);
     CHECK(2, 0x10, 0, 0, 0, 0, 0, 0);
     CHECK(2, 0x11, 1, 2, 3, 4);

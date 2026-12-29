@@ -737,6 +737,8 @@
            post_read = 0U;
          }
          if (response_value != DAP_TRANSFER_OK) {
+           // Skip the current operand before scanning canceled requests.
+           if (request_value & DAP_TRANSFER_MATCH_VALUE) request += 4;
            break;
          }
          // Store previous AP data
@@ -851,6 +853,8 @@
            response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
          if (response_value != DAP_TRANSFER_OK) {
+           // Skip the current operand before scanning canceled requests.
+           request += 4;
            break;
          }
          // Store previous data
