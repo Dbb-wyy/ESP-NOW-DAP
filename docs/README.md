@@ -6,6 +6,7 @@
 
 | 要解决的问题 | 入口 |
 |---|---|
+| 默认引脚、无线参数、包长与灯效 | [配置参考](configuration.md) |
 | 如何接线、构建和运行 OpenOCD / GDB | [联调手册](bringup.md) |
 | 调试和串口如何共享无线链路 | [当前架构](architecture.md) |
 | USB 分包、帧字段、重试和失败语义 | [协议规范](protocol.md) |
