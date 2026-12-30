@@ -6,8 +6,8 @@
 
 截至 2026-12-30，固件基线为 `v2-dap128-baseline-20261229`（`c60ba88`）。M0 已归档，待新旧 S3 对照。M1–M4 已有首版实现、回放和部分实板数据。M5 默认启用 128 B，保留 64 B 对照。早期 128 B 对照读速中位提升 51.7%。128 B 在 4 米的查询和读回通过，但该轮串口线脱落，仍缺同位置的有效并发与单字 P99。192 B 实验档在 4 米通过短测，5 米出现一次读回失败。M6、M7 尚未验收。详见 [DAP 报告](results/dap-128-results.md)。
 
-- 对照分支 `codex/baseline-24m`，标签 `baseline-s3-c6-24m-20261228`。原始二进制与 94 项 SHA-256 清单位于主工作树 `perf_out/baselines/baseline-s3-c6-24m-20261228/`。
-- V2 已进入 `main`，`legacy/v1` 保存旧主线。后续从 `main` 开功能分支，原 `codex/transport-v2` 保留。每次写入前核对分支、板卡身份、镜像角色和版本。硬件对照用原包，V2 联调成对更新主从。
+- 24 Mbps 源码对照标签为 `baseline-s3-c6-24m-20261228`。本地主工作树固定在 `baseline-24m-worktree`（`cf42cf1`）。原始二进制与 94 项 SHA-256 清单位于主工作树 `perf_out/baselines/baseline-s3-c6-24m-20261228/`。
+- V2 已进入 `main`，`legacy/v1` 保存旧主线。当前功能分支为 `feat/v2-diagnostics`，后续从 `main` 开分支。每次写入前核对分支、板卡身份、镜像角色和版本。硬件对照用原包，V2 联调成对更新主从。
 - 兼容条件为原版 OpenOCD、标准 CMSIS-DAP v2、OpenOCD GDB Server 与 CDC。先保证同一目标、命令次序、数据完整和可恢复，再按有效吞吐、P99 和最长中断评估收益。
 
 已补测 5 米及 8–10 米的 30 Hz 并发。金属遮挡时三轮读回均超出 20 秒窗口，35 秒补测通过。两板已有本地控制台统计。[诊断分支](results/v2-diagnostics.md)已实现 S3 本地只读快照和发送等待计时，计划先按[测试规范](testing.md)验证主机开销，再接入从机远程统计。[串口报告](results/uart-reliability.md)保留高负载异常。
